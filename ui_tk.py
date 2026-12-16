@@ -4137,7 +4137,7 @@ a:hover {{ text-decoration: underline; }}
         self.btn_solidworks = ttk.Button(actions_frm, text="Solidworks", style="Primary.TButton", width=10, command=self.open_solidworks)
         self.btn_solidworks.pack(side="left", padx=4)
         
-        self.btn_orphan = ttk.Button(actions_frm, text="Orphan", style="Danger.TButton", width=8, command=self.open_orphan_dialog)
+        self.btn_orphan = ttk.Button(actions_frm, text="Orphan", style="BOM.TButton", width=8, command=self.open_orphan_dialog)
         self.btn_orphan.pack(side="left", padx=4)
 
         self.btn_export = ttk.Button(actions_frm, text="EXPORT", style="BOM.TButton", width=8, command=self.open_export_dialog)
