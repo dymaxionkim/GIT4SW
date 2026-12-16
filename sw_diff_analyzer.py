@@ -695,6 +695,7 @@ class BackgroundDiffWorker:
         set_suppress_auto_lock_cb,
         on_status_change_cb=None,
         log_cb=None,
+        is_sw_running_cb=None,
     ):
         self._get_git_service = get_git_service_cb
         self._get_workspace_path = get_workspace_path_cb
@@ -704,6 +705,7 @@ class BackgroundDiffWorker:
         self._set_suppress_auto_lock = set_suppress_auto_lock_cb
         self._on_status_change = on_status_change_cb
         self._log = log_cb
+        self._is_sw_running = is_sw_running_cb
 
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -713,6 +715,10 @@ class BackgroundDiffWorker:
         self._tracked_targets = {}  # lower_rel_path -> (rel_path, status)
         self._is_indexing = False
         self._failed_signatures = {}  # lower_rel_path -> (mtime_ns, size, head_oid) to avoid infinite retry loops
+        self._incoming_snapshot = None
+        self._snapshot_dirty = False
+        self._last_emitted_status = None
+        self._sw_not_running_until = 0.0
 
         self._thread = threading.Thread(target=self._loop, name="GIT4SW-BgDiffWorker", daemon=True)
         self._thread.start()
@@ -726,10 +732,32 @@ class BackgroundDiffWorker:
             self._pending.clear()
             self._tracked_targets.clear()
             self._failed_signatures.clear()
-        self._emit_status()
+            self._incoming_snapshot = None
+            self._snapshot_dirty = False
+            self._last_emitted_status = None
+            self._sw_not_running_until = 0.0
+        self._emit_status_values(0, 0, False)
 
     def schedule_files(self, file_entries):
-        """Queue changed SolidWorks files (list of dicts {'file': rel, 'status': st})."""
+        """Non-blocking enqueue of changed SolidWorks files for background cache/diff check."""
+        filtered_items = []
+        for entry in (file_entries or []):
+            rel = entry.get("file", "").replace("\\", "/")
+            st = entry.get("status", "unmodified")
+            if st not in ("modified", "untracked", "deleted"):
+                continue
+            if os.path.splitext(rel)[1].lower() not in SW_EXTENSIONS:
+                continue
+            filtered_items.append((rel, st))
+
+        with self._lock:
+            self._incoming_snapshot = filtered_items
+            self._snapshot_dirty = True
+
+        self._wake_event.set()
+
+    def _sync_pending_from_snapshot(self, snapshot_items):
+        """Resolve HEAD OIDs in batch and reconcile cache/pending queue on the worker thread."""
         cfg = self._load_config() or {}
         auto_bg = cfg.get("auto_bg_diff", True)
         if isinstance(auto_bg, str):
@@ -738,48 +766,48 @@ class BackgroundDiffWorker:
         git_service = self._get_git_service()
         workspace_path = self._get_workspace_path()
         if not git_service or not git_service.is_git_repo():
+            with self._lock:
+                self._tracked_targets = {}
+                self._pending.clear()
+            self._emit_status_values(0, 0, False)
             return
 
         cache = DiffCacheStore(git_service)
-        new_tracked = {}
-        enqueued_any = False
+        head_paths = [rel for rel, st in snapshot_items if st != "untracked"]
+        head_oids = git_service.get_files_head_oids(head_paths) if head_paths else {}
 
-        for entry in (file_entries or []):
-            rel = entry.get("file", "").replace("\\", "/")
-            st = entry.get("status", "unmodified")
-            if st not in ("modified", "untracked", "deleted"):
-                continue
-            if os.path.splitext(rel)[1].lower() not in SW_EXTENSIONS:
-                continue
+        with self._lock:
+            failed_copy = dict(self._failed_signatures)
+            indexing = self._is_indexing
+
+        new_tracked = {}
+        new_pending = {}
+        ready = 0
+
+        for rel, st in snapshot_items:
             key = rel.lower()
             new_tracked[key] = (rel, st)
-
-            if not auto_bg:
-                continue
-
             abs_path = os.path.join(workspace_path, rel)
-            head_oid = None if st == "untracked" else git_service.get_file_head_oid(rel)
+            head_oid = None if st == "untracked" else head_oids.get(key)
+
             if cache.get_valid_cached_delta(rel, st, abs_path, head_oid) is not None:
+                ready += 1
                 continue
 
-            # Skip if this exact file signature already failed once in background
-            sig = self._file_signature(abs_path, st, head_oid)
-            with self._lock:
-                if self._failed_signatures.get(key) == sig:
-                    continue
-                self._pending[key] = (rel, st)
-                enqueued_any = True
+            if auto_bg:
+                sig = self._file_signature(abs_path, st, head_oid)
+                if failed_copy.get(key) != sig:
+                    new_pending[key] = (rel, st)
 
         with self._lock:
             self._tracked_targets = new_tracked
-            # Remove files no longer changed from pending
-            for k in list(self._pending.keys()):
-                if k not in new_tracked:
-                    del self._pending[k]
+            if auto_bg:
+                self._pending = new_pending
+            else:
+                self._pending.clear()
+            indexing = self._is_indexing
 
-        if enqueued_any:
-            self._wake_event.set()
-        self._emit_status()
+        self._emit_status_values(ready, len(snapshot_items), indexing)
 
     @staticmethod
     def _file_signature(abs_path, status, head_oid):
@@ -812,21 +840,37 @@ class BackgroundDiffWorker:
             with self._lock:
                 indexing = self._is_indexing
 
+        head_paths = [rel for rel, st in items if st != "untracked"]
+        head_oids = git_service.get_files_head_oids(head_paths) if head_paths else {}
+
         cache = DiffCacheStore(git_service)
         ready = 0
         for rel, st in items:
             abs_path = os.path.join(workspace_path, rel)
-            head_oid = None if st == "untracked" else git_service.get_file_head_oid(rel)
+            head_oid = None if st == "untracked" else head_oids.get(rel.lower())
             if cache.get_valid_cached_delta(rel, st, abs_path, head_oid) is not None:
                 ready += 1
         return ready, len(items), indexing
+
+    def _emit_status_values(self, ready, total, indexing):
+        if not self._on_status_change:
+            return
+        state = (ready, total, bool(indexing))
+        with self._lock:
+            if state == self._last_emitted_status:
+                return
+            self._last_emitted_status = state
+        try:
+            self._on_status_change(*state)
+        except Exception:
+            pass
 
     def _emit_status(self):
         if not self._on_status_change:
             return
         try:
             ready, total, indexing = self.get_cache_progress()
-            self._on_status_change(ready, total, indexing)
+            self._emit_status_values(ready, total, indexing)
         except Exception:
             pass
 
@@ -912,9 +956,12 @@ class BackgroundDiffWorker:
         backup_dir = os.path.normpath(os.path.join(workspace_path, ".backup"))
 
         try:
+            head_paths = [rel for rel, status in batch_items if status != "untracked"]
+            head_oids = git_service.get_files_head_oids(head_paths) if head_paths else {}
+
             for rel_path, status in batch_items:
                 abs_path = os.path.normpath(os.path.join(workspace_path, rel_path))
-                head_oid = None if status == "untracked" else git_service.get_file_head_oid(rel_path)
+                head_oid = None if status == "untracked" else head_oids.get(rel_path.lower())
 
                 cached = cache.get_valid_cached_delta(rel_path, status, abs_path, head_oid)
                 if cached is not None:
@@ -1028,6 +1075,19 @@ class BackgroundDiffWorker:
             if self._stop_event.is_set():
                 break
 
+            snapshot_to_sync = None
+            with self._lock:
+                if self._snapshot_dirty:
+                    snapshot_to_sync = self._incoming_snapshot
+                    self._snapshot_dirty = False
+
+            if snapshot_to_sync is not None:
+                try:
+                    self._sync_pending_from_snapshot(snapshot_to_sync)
+                except Exception as e:
+                    if self._log:
+                        print(f"[BgDiffWorker] Snapshot sync error: {e}", flush=True)
+
             with self._lock:
                 if not self._pending:
                     continue
@@ -1037,6 +1097,12 @@ class BackgroundDiffWorker:
             if isinstance(auto_bg, str):
                 auto_bg = auto_bg.strip().lower() not in ("false", "0", "no")
             if not auto_bg:
+                continue
+
+            # Guard 0: Skip COM extraction if SolidWorks is not running or in cooldown backoff
+            if callable(self._is_sw_running) and not self._is_sw_running():
+                continue
+            if time.monotonic() < self._sw_not_running_until:
                 continue
 
             # Guard 1: Do not compete with active GIT4SW tasks (EXPORT, BOM, Git sync)
@@ -1074,9 +1140,9 @@ class BackgroundDiffWorker:
                     for rel, _ in batch:
                         if rel.lower() in deltas:
                             self._pending.pop(rel.lower(), None)
-                    # If SolidWorks isn't running, keep items in pending silently until SW starts or user clicks AI Draft
-                    if run_err and "not running" in str(run_err).lower():
-                        pass
+                # If SolidWorks isn't running, back off so we don't spin extracting HEAD blobs repeatedly
+                if run_err and "not running" in str(run_err).lower():
+                    self._sw_not_running_until = time.monotonic() + 30.0
             except Exception as e:
                 if self._log:
                     print(f"[BgDiffWorker] Error: {e}", flush=True)
@@ -1085,9 +1151,9 @@ class BackgroundDiffWorker:
                     self._is_indexing = False
                 self._emit_status()
 
-            # Brief cooldown between small batches
-            if not self._stop_event.is_set():
-                self._stop_event.wait(timeout=1.5)
+            # Brief cooldown between small batches (wake immediately if a new snapshot arrives)
+            if not self._stop_event.is_set() and not self._snapshot_dirty:
+                self._wake_event.wait(timeout=1.5)
 
     def prepare_diffs_for_commit(self, target_entries, progress_cb=None):
         """Synchronously gather diffs for [AI Draft]:
@@ -1103,6 +1169,14 @@ class BackgroundDiffWorker:
         sw_missing = []
         cached_map = {}
 
+        sw_head_paths = [
+            entry["file"].replace("\\", "/")
+            for entry in target_entries
+            if os.path.splitext(entry.get("file", ""))[1].lower() in SW_EXTENSIONS
+            and entry.get("status", "modified") != "untracked"
+        ]
+        head_oids = git_service.get_files_head_oids(sw_head_paths) if sw_head_paths else {}
+
         for entry in target_entries:
             rel = entry["file"].replace("\\", "/")
             st = entry.get("status", "modified")
@@ -1113,7 +1187,7 @@ class BackgroundDiffWorker:
                 continue
 
             abs_path = os.path.normpath(os.path.join(workspace_path, rel))
-            head_oid = None if st == "untracked" else git_service.get_file_head_oid(rel)
+            head_oid = None if st == "untracked" else head_oids.get(rel.lower())
             cached = cache.get_valid_cached_delta(rel, st, abs_path, head_oid)
             if cached is not None:
                 cached_map[rel.lower()] = cached

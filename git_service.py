@@ -613,6 +613,7 @@ class GitService:
         self._load_config_paths()
         self._apply_git_paths()
         self.repo = None
+        self._repo_lock = threading.Lock()
         self._default_branch_cached = None
         self.last_purged_backups = []
         self._load_repo()
@@ -678,10 +679,11 @@ class GitService:
                 pass
 
     def _load_repo(self):
-        try:
-            self.repo = git.Repo(self.repo_path)
-        except Exception:
-            self.repo = None
+        with self._repo_lock:
+            try:
+                self.repo = git.Repo(self.repo_path)
+            except Exception:
+                self.repo = None
 
     def _run_lfs_cmd(self, args, check=True):
         """Runs a Git CLI command for LFS operations (locks, pull, push) which GitPython doesn't natively wrap cleanly."""
@@ -750,8 +752,21 @@ class GitService:
 
     def is_git_repo(self):
         """Checks if the directory is a valid git repository."""
-        self._load_repo()
-        return self.repo is not None
+        with self._repo_lock:
+            if self.repo is not None:
+                try:
+                    git_dir = self.repo.git_dir
+                    if git_dir and os.path.isdir(git_dir):
+                        return True
+                except Exception:
+                    pass
+                self.repo = None
+
+            try:
+                self.repo = git.Repo(self.repo_path)
+            except Exception:
+                self.repo = None
+            return self.repo is not None
 
     # -- app-internal .backup folder -------------------------------------
     def ensure_backup_ignored(self):
@@ -1067,6 +1082,19 @@ class GitService:
             
         return "/".join(corrected_parts)
 
+    @staticmethod
+    def _unquote_git_path(path):
+        """Unquote C-escaped paths returned by Git CLI when core.quotepath is triggered."""
+        if path.startswith('"') and path.endswith('"'):
+            inner = path[1:-1]
+            try:
+                import codecs
+                b, _ = codecs.escape_decode(bytes(inner, "utf-8"))
+                return b.decode("utf-8")
+            except Exception:
+                return inner
+        return path
+
     def get_status(self, locks=None):
         """
         Scans workspace directory files and merges Git status with LFS lock status.
@@ -1077,27 +1105,8 @@ class GitService:
         # 1. Fetch LFS locks if not provided
         if locks is None:
             locks = self.get_lfs_locks()
-        
-        # 1.5 Fetch ignored files to exclude them from the file list
-        ignored_files = set()
-        try:
-            ignored_out = self._run_lfs_cmd(["git", "-c", "core.quotepath=false", "ls-files", "--others", "--ignored", "--exclude-standard"])
-            for line in ignored_out.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                if line.startswith('"') and line.endswith('"'):
-                    line = line[1:-1]
-                    try:
-                        import codecs
-                        b, _ = codecs.escape_decode(bytes(line, "utf-8"))
-                        line = b.decode("utf-8")
-                    except Exception:
-                        pass
-                ignored_files.add(line.replace("\\", "/").lower())
-        except Exception:
-            pass
-        
+        locks_lower = {k.lower().replace("\\", "/"): v for k, v in locks.items()}
+
         # 2. Get status via git status --porcelain
         changed_files = {}
         try:
@@ -1110,14 +1119,7 @@ class GitService:
                         filepath = filepath.split(" -> ", 1)[1].strip()
                     if "\t" in filepath:
                         filepath = filepath.split("\t")[0].replace("\\", "/")
-                    if filepath.startswith('"') and filepath.endswith('"'):
-                        filepath = filepath[1:-1]
-                        try:
-                            import codecs
-                            b, _ = codecs.escape_decode(bytes(filepath, "utf-8"))
-                            filepath = b.decode("utf-8").replace("\\", "/")
-                        except Exception:
-                            pass
+                    filepath = self._unquote_git_path(filepath).replace("\\", "/")
 
                     if is_backup_path(filepath):
                         continue
@@ -1140,6 +1142,8 @@ class GitService:
                         changed_files[filepath] = "modified"
         except Exception:
             pass
+
+        changed_lower = {k.lower(): v for k, v in changed_files.items()}
             
         sw_files = []
         try:
@@ -1149,16 +1153,7 @@ class GitService:
                 line = line.strip()
                 if not line:
                     continue
-                if line.startswith('"') and line.endswith('"'):
-                    line = line[1:-1]
-                    try:
-                        import codecs
-                        b, _ = codecs.escape_decode(bytes(line, "utf-8"))
-                        line = b.decode("utf-8")
-                    except Exception:
-                        pass
-                
-                rel_path = line.replace("\\", "/")
+                rel_path = self._unquote_git_path(line).replace("\\", "/")
                 # .backup/ is app-internal scratch space and must never appear in the
                 # File Manager list, even if some files were tracked before it was
                 # added to .gitignore. Exclude the directory at any nesting level.
@@ -1166,24 +1161,12 @@ class GitService:
                     continue
                 ext = os.path.splitext(rel_path)[1].lower()
                 if ext in [".sldprt", ".sldasm", ".slddrw"]:
-                    if rel_path.lower() in ignored_files:
-                        continue
-                    
-                    status_desc = 'unmodified'
-                    for c_path, c_status in changed_files.items():
-                        if c_path.lower() == rel_path.lower():
-                            status_desc = c_status
-                            break
-                            
+                    rel_path_lower = rel_path.lower()
+                    status_desc = changed_lower.get(rel_path_lower, 'unmodified')
+
                     full_path = os.path.join(self.repo_path, rel_path)
                     if os.path.exists(full_path) or status_desc == 'deleted':
-                        
-                        # Case-insensitive lookup in locks
-                        lock_info = None
-                        for l_path, l_val in locks.items():
-                            if l_path.lower() == rel_path.lower():
-                                lock_info = l_val
-                                break
+                        lock_info = locks_lower.get(rel_path_lower)
                         locked = lock_info is not None
                         locked_by = lock_info['owner'] if locked else None
                         is_our_lock = lock_info['is_ours'] if locked else False
@@ -1448,37 +1431,130 @@ class GitService:
         description = "\n".join(line.rstrip() for line in body_lines).strip()
         return summary, description
 
+    def get_files_head_oids(self, rel_paths):
+        """Batch-resolve HEAD content identifiers ('lfs_<sha256>' or 'blob_<sha1>') for rel_paths.
+
+        Uses two Git CLI calls (ls-tree + cat-file --batch) so calling across many files is
+        thread-safe and orders of magnitude faster than per-file GitPython tree lookups.
+        Returns {rel_path_lower: oid_str} for files present in HEAD.
+        """
+        result = {}
+        if not rel_paths or not self.is_git_repo():
+            return result
+
+        target_lower = {
+            str(p).replace("\\", "/").lstrip("./").lower()
+            for p in rel_paths
+            if p
+        }
+        if not target_lower:
+            return result
+
+        try:
+            ls_out = self._run_lfs_cmd(
+                ["git", "-c", "core.quotepath=false", "ls-tree", "-r", "-l", "HEAD"],
+                check=False,
+            )
+        except Exception:
+            return result
+
+        if not ls_out:
+            return result
+
+        small_blobs = []
+        for line in ls_out.splitlines():
+            if "\t" not in line:
+                continue
+            meta, raw_path = line.split("\t", 1)
+            parts = meta.split()
+            if len(parts) < 4 or parts[1] != "blob":
+                continue
+            path_norm = self._unquote_git_path(raw_path).replace("\\", "/").lower()
+            if path_norm not in target_lower:
+                continue
+            sha = parts[2]
+            try:
+                size = int(parts[3])
+            except ValueError:
+                size = 256
+            if size < 256:
+                small_blobs.append((path_norm, sha))
+            else:
+                result[path_norm] = f"blob_{sha}"
+
+        if small_blobs:
+            unique_shas = list(dict.fromkeys(sha for _, sha in small_blobs))
+            sha_to_oid = {}
+            git_exe = self.git_path if (self.git_path and os.path.exists(self.git_path)) else "git"
+            kwargs = {}
+            if sys.platform == "win32":
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = subprocess.SW_HIDE
+                kwargs["startupinfo"] = si
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+            try:
+                batch_input = ("\n".join(unique_shas) + "\n").encode("utf-8")
+                res = subprocess.run(
+                    [git_exe, "cat-file", "--batch"],
+                    input=batch_input,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=self.repo_path,
+                    **kwargs,
+                )
+                if res.returncode == 0 and res.stdout:
+                    raw = res.stdout
+                    idx = 0
+                    total_len = len(raw)
+                    while idx < total_len:
+                        nl = raw.find(b"\n", idx)
+                        if nl == -1:
+                            break
+                        header = raw[idx:nl].decode("utf-8", errors="ignore").strip()
+                        idx = nl + 1
+                        hparts = header.split()
+                        if len(hparts) < 2:
+                            continue
+                        obj_sha = hparts[0]
+                        if hparts[1] == "missing" or len(hparts) < 3:
+                            continue
+                        try:
+                            obj_size = int(hparts[2])
+                        except ValueError:
+                            break
+                        payload = raw[idx:idx + obj_size]
+                        idx += obj_size
+                        if idx < total_len and raw[idx:idx + 1] == b"\n":
+                            idx += 1
+
+                        resolved_oid = f"blob_{obj_sha}"
+                        if payload.startswith(b"version https://git-lfs.github.com/spec/v1"):
+                            pointer_text = payload.decode("utf-8", errors="ignore")
+                            for pline in pointer_text.splitlines():
+                                pline = pline.strip()
+                                if pline.startswith("oid sha256:"):
+                                    oid = pline.split("oid sha256:", 1)[1].strip()
+                                    if oid:
+                                        resolved_oid = f"lfs_{oid}"
+                                    break
+                        sha_to_oid[obj_sha] = resolved_oid
+            except Exception:
+                pass
+
+            for path_norm, sha in small_blobs:
+                result[path_norm] = sha_to_oid.get(sha, f"blob_{sha}")
+
+        return result
+
     def get_file_head_oid(self, rel_path):
         """Return a stable content identifier for HEAD:<rel_path> ('lfs_<sha256>' or 'blob_<sha1>'),
         or None if the file does not exist in HEAD."""
-        if not self.is_git_repo():
+        if not rel_path:
             return None
-        try:
-            if not self.repo.head.is_valid():
-                return None
-            norm_rel = self.get_correct_filepath_casing(rel_path).replace("\\", "/")
-            tree = self.repo.head.commit.tree
-            blob = tree / norm_rel
-        except Exception:
-            return None
-
-        try:
-            if blob.size < 256:
-                raw_bytes = blob.data_stream.read()
-                if raw_bytes.startswith(b"version https://git-lfs.github.com/spec/v1"):
-                    pointer_text = raw_bytes.decode("utf-8", errors="ignore")
-                    for pline in pointer_text.splitlines():
-                        pline = pline.strip()
-                        if pline.startswith("oid sha256:"):
-                            oid = pline.split("oid sha256:", 1)[1].strip()
-                            if oid:
-                                return f"lfs_{oid}"
-            return f"blob_{blob.hexsha}"
-        except Exception:
-            try:
-                return f"blob_{blob.hexsha}"
-            except Exception:
-                return None
+        norm_key = str(rel_path).replace("\\", "/").lstrip("./").lower()
+        return self.get_files_head_oids([rel_path]).get(norm_key)
 
     def extract_head_version_to_file(self, rel_path, dest_path):
         """Extract HEAD:<rel_path> to dest_path, automatically smudging Git LFS pointers."""

@@ -1890,8 +1890,12 @@ def queue_during_bg_tasks(method):
     def wrapper(self, *args, **kwargs):
         def task():
             method(self, *args, **kwargs)
+        task._action_name = method.__name__
         if self.bg_tasks_count > 0:
             action_name = method.__name__.replace("_", " ").title()
+            if method.__name__ in ("refresh_file_list", "refresh_history"):
+                if any(getattr(t, "_action_name", None) == method.__name__ for t in self.pending_button_tasks):
+                    return
             if "Refresh" not in action_name:
                 self.write_log(f"Working state: '{action_name}' queued and will start after the active process finishes.", "info")
             self.pending_button_tasks.append(task)
@@ -2014,6 +2018,10 @@ class GIT4SWApp(tk.Tk):
         self.suppress_auto_lock = False
         self.commit_description_body = ""
         self._history_commit_map = {}
+        self._sw_is_running = False
+        self._cached_repo_size_str = "-"
+        self._cached_repo_size_time = 0.0
+        self._cached_repo_size_path = ""
 
         # Zero-Interference background SolidWorks diff pre-computer
         self.bg_diff_worker = BackgroundDiffWorker(
@@ -2025,6 +2033,7 @@ class GIT4SWApp(tk.Tk):
             set_suppress_auto_lock_cb=lambda flag: setattr(self, 'suppress_auto_lock', bool(flag)),
             on_status_change_cb=self._on_bg_diff_status_changed,
             log_cb=lambda m: self.write_log(m, "info"),
+            is_sw_running_cb=lambda: getattr(self, '_sw_is_running', False),
         )
         
         # Monitor thread for SolidWorks active document status
@@ -3733,8 +3742,9 @@ a:hover {{ text-decoration: underline; }}
         self.refresh_sw_library_status()
         self.ent_local_dir.delete(0, tk.END)
         self.ent_local_dir.insert(0, os.path.normpath(self.workspace_path))
-        # Reset cached first-commit info so it's re-fetched for the new repository
+        # Reset cached first-commit and size info so they're re-fetched for the repository
         self._cached_repo_start = None
+        self._cached_repo_size_time = 0.0
         
         # Update button labels to reflect the detected default branch
         default_branch = self.git_service.detect_default_branch()
@@ -4077,8 +4087,8 @@ a:hover {{ text-decoration: underline; }}
         # Header Row
         header_frm = ttk.Frame(main_panel)
         header_frm.pack(fill="x", pady=(0, 6))
-        btn_refresh = ttk.Button(header_frm, text="Refresh", command=self.refresh_file_list)
-        btn_refresh.pack(side="right")
+        self.btn_refresh = ttk.Button(header_frm, text="Refresh", command=self.refresh_file_list)
+        self.btn_refresh.pack(side="right")
         self.btn_find_top = ttk.Button(header_frm, text="Find Top", style="Primary.TButton", command=self.find_top_assemblies)
         self.btn_find_top.pack(side="right", padx=(0, 8))
         btn_open = ttk.Button(header_frm, text="Open", command=self.open_workspace_in_explorer)
@@ -4405,18 +4415,69 @@ a:hover {{ text-decoration: underline; }}
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    @staticmethod
+    def _sync_disk_lock_permissions(workspace_path, remote_locks):
+        """Sync read-only flags on disk to match remote LFS lock ownership."""
+        import stat
+        cleared_count = 0
+        marked_ro_count = 0
+        for rel_path, lock_info in (remote_locks or {}).items():
+            abs_path = os.path.abspath(os.path.join(workspace_path, rel_path))
+            if os.path.exists(abs_path):
+                try:
+                    mode = os.stat(abs_path).st_mode
+                    if lock_info.get('is_ours'):
+                        if not (mode & stat.S_IWRITE):
+                            os.chmod(abs_path, mode | stat.S_IWRITE)
+                            cleared_count += 1
+                    else:
+                        if (mode & stat.S_IWRITE):
+                            os.chmod(abs_path, mode & ~stat.S_IWRITE)
+                            marked_ro_count += 1
+                except Exception as ce:
+                    print(f"Failed to adjust attribute on '{abs_path}': {ce}")
+        return cleared_count, marked_ro_count
+
+    def _apply_locks_to_files_data(self, remote_locks):
+        """Update cached files_data lock columns in-place without re-running git status."""
+        if not getattr(self, 'files_data', None):
+            return
+        locks_lower = {k.lower().replace("\\", "/"): v for k, v in (remote_locks or {}).items()}
+        changed = False
+        for f in self.files_data:
+            f_path_lower = f['file'].lower().replace("\\", "/")
+            if f_path_lower in locks_lower:
+                new_locked = True
+                new_by = locks_lower[f_path_lower]['owner']
+                new_ours = locks_lower[f_path_lower]['is_ours']
+            else:
+                new_locked = False
+                new_by = None
+                new_ours = False
+            if (
+                f.get('locked') != new_locked
+                or f.get('locked_by') != new_by
+                or f.get('is_our_lock') != new_ours
+            ):
+                f['locked'] = new_locked
+                f['locked_by'] = new_by
+                f['is_our_lock'] = new_ours
+                changed = True
+        if changed:
+            self.populate_file_table()
+
     @queue_during_bg_tasks
-    def refresh_file_list(self):
+    def refresh_file_list(self, preloaded_locks=None):
         if getattr(self, 'is_refreshing_file_list', False):
             return
             
         if not self.git_service.is_git_repo():
-            for item in self.tree.get_children():
-                self.tree.delete(item)
+            children = self.tree.get_children()
+            if children:
+                self.tree.treeview.delete(*children)
             return
 
         self.is_refreshing_file_list = True
-        self.increment_tasks()
 
         # Carry over previous lock info to prevent visual flickering
         old_locks = {}
@@ -4430,16 +4491,21 @@ a:hover {{ text-decoration: underline; }}
 
         def run():
             try:
-                # 1. Fetch file list locally using locks={} to avoid network calls
-                files_data = self.git_service.get_status(locks={})
-                
-                # Carry over previous lock info
-                for f in files_data:
-                    f_path_lower = f['file'].lower().replace("\\", "/")
-                    if f_path_lower in old_locks:
-                        f['locked'] = old_locks[f_path_lower]['locked']
-                        f['locked_by'] = old_locks[f_path_lower]['locked_by']
-                        f['is_our_lock'] = old_locks[f_path_lower]['is_our_lock']
+                if preloaded_locks is not None:
+                    files_data = self.git_service.get_status(locks=preloaded_locks)
+                    cleared_count, marked_ro_count = self._sync_disk_lock_permissions(
+                        self.workspace_path, preloaded_locks
+                    )
+                else:
+                    # 1. Fetch file list locally using locks={} to avoid network calls
+                    files_data = self.git_service.get_status(locks={})
+                    for f in files_data:
+                        f_path_lower = f['file'].lower().replace("\\", "/")
+                        if f_path_lower in old_locks:
+                            f['locked'] = old_locks[f_path_lower]['locked']
+                            f['locked_by'] = old_locks[f_path_lower]['locked_by']
+                            f['is_our_lock'] = old_locks[f_path_lower]['is_our_lock']
+                    cleared_count, marked_ro_count = 0, 0
                 
                 def update_gui():
                     self.files_data = files_data
@@ -4462,66 +4528,38 @@ a:hover {{ text-decoration: underline; }}
                     self.populate_file_table()
                     if hasattr(self, "bg_diff_worker"):
                         self.bg_diff_worker.schedule_files(files_data)
+                    if preloaded_locks is not None and (cleared_count > 0 or marked_ro_count > 0):
+                        self.write_log(
+                            f"Synced local file permissions: Cleared read-only on {cleared_count} files (locked by you), "
+                            f"marked {marked_ro_count} files as read-only (locked by others).",
+                            "success"
+                        )
                             
                 self.task_queue.put(('callback', None, update_gui))
                 
-                # 2. Trigger asynchronous background remote lock fetch
-                def fetch_remote_locks():
-                    try:
-                        remote_locks = self.git_service.get_lfs_locks()
-                        
-                        # Sync file permissions on disk based on retrieved locks!
-                        import stat
-                        cleared_count = 0
-                        marked_ro_count = 0
-                        for rel_path, lock_info in remote_locks.items():
-                            abs_path = os.path.abspath(os.path.join(self.workspace_path, rel_path))
-                            if os.path.exists(abs_path):
-                                try:
-                                    mode = os.stat(abs_path).st_mode
-                                    if lock_info.get('is_ours'):
-                                        # Clear read-only (ensure S_IWRITE)
-                                        if not (mode & stat.S_IWRITE):
-                                            os.chmod(abs_path, mode | stat.S_IWRITE)
-                                            cleared_count += 1
-                                    else:
-                                        # Make read-only (remove S_IWRITE)
-                                        if (mode & stat.S_IWRITE):
-                                            os.chmod(abs_path, mode & ~stat.S_IWRITE)
-                                            marked_ro_count += 1
-                                except Exception as ce:
-                                    print(f"Failed to adjust attribute on '{abs_path}': {ce}")
-                        
-                        def update_locks_gui():
-                            if not getattr(self, 'files_data', None):
-                                return
+                # 2. Trigger asynchronous background remote lock fetch only if locks weren't preloaded
+                if preloaded_locks is None:
+                    def fetch_remote_locks():
+                        try:
+                            remote_locks = self.git_service.get_lfs_locks()
+                            c_cnt, m_cnt = self._sync_disk_lock_permissions(
+                                self.workspace_path, remote_locks
+                            )
                             
-                            locks_lower = {k.lower().replace("\\", "/"): v for k, v in remote_locks.items()}
-                            
-                            for f in self.files_data:
-                                f_path_lower = f['file'].lower().replace("\\", "/")
-                                if f_path_lower in locks_lower:
-                                    f['locked'] = True
-                                    f['locked_by'] = locks_lower[f_path_lower]['owner']
-                                    f['is_our_lock'] = locks_lower[f_path_lower]['is_ours']
-                                else:
-                                    f['locked'] = False
-                                    f['locked_by'] = None
-                                    f['is_our_lock'] = False
-                                    
-                            self.populate_file_table()
-                            if cleared_count > 0 or marked_ro_count > 0:
-                                self.write_log(
-                                    f"Synced local file permissions: Cleared read-only on {cleared_count} files (locked by you), "
-                                    f"marked {marked_ro_count} files as read-only (locked by others).",
-                                    "success"
-                                )
-                            
-                        self.task_queue.put(('callback', None, update_locks_gui))
-                    except Exception as le:
-                        print(f"Background locks fetch failed: {le}")
-                
-                threading.Thread(target=fetch_remote_locks, daemon=True).start()
+                            def update_locks_gui():
+                                self._apply_locks_to_files_data(remote_locks)
+                                if c_cnt > 0 or m_cnt > 0:
+                                    self.write_log(
+                                        f"Synced local file permissions: Cleared read-only on {c_cnt} files (locked by you), "
+                                        f"marked {m_cnt} files as read-only (locked by others).",
+                                        "success"
+                                    )
+                                
+                            self.task_queue.put(('callback', None, update_locks_gui))
+                        except Exception as le:
+                            print(f"Background locks fetch failed: {le}")
+                    
+                    threading.Thread(target=fetch_remote_locks, daemon=True).start()
                 
             except Exception as e:
                 def on_error():
@@ -4529,7 +4567,6 @@ a:hover {{ text-decoration: underline; }}
                 self.task_queue.put(('callback', None, on_error))
             finally:
                 self.is_refreshing_file_list = False
-                self.decrement_tasks()
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -4575,10 +4612,13 @@ a:hover {{ text-decoration: underline; }}
             values = self.tree.item(item, 'values')
             if values:
                 selected_paths.append(values[0].replace("\\", "/"))
+        selected_set = set(selected_paths)
+        open_lower_set = {f.lower() for f in self.last_open_files}
                 
-        # Clear list
-        for item in self.tree.get_children():
-            self.tree.delete(item)
+        # Clear list in one batch
+        children = self.tree.get_children()
+        if children:
+            self.tree.treeview.delete(*children)
             
         if not getattr(self, 'files_data', None):
             return
@@ -4609,12 +4649,7 @@ a:hover {{ text-decoration: underline; }}
             }
             filtered_files.sort(key=lambda f: (status_weights.get(f['status'], 9), f['file'].lower()))
         elif sort_method == "by Solidworks":
-            def get_sw_weight(f):
-                for open_f in self.last_open_files:
-                    if open_f.lower() == f['file'].lower():
-                        return 0  # "Open" first
-                return 1  # "—" next
-            filtered_files.sort(key=lambda f: (get_sw_weight(f), f['file'].lower()))
+            filtered_files.sort(key=lambda f: (0 if f['file'].lower() in open_lower_set else 1, f['file'].lower()))
         elif sort_method == "by Locked":
             def get_locked_owner(f):
                 val = f.get('locked_by') if f.get('locked') else "—"
@@ -4624,21 +4659,15 @@ a:hover {{ text-decoration: underline; }}
             filtered_files.sort(key=lambda f: (os.path.basename(f['file']).lower(), f['file'].lower()))
             
         # 3. Populate tree
+        status_map = {
+            'modified': '🟢 Modified',
+            'untracked': '🔵 New File',
+            'deleted': '🔴 Deleted',
+            'unmodified': '⚪ Unmodified'
+        }
         for file_info in filtered_files:
-            status_map = {
-                'modified': '🟢 Modified',
-                'untracked': '🔵 New File',
-                'deleted': '🔴 Deleted',
-                'unmodified': '⚪ Unmodified'
-            }
             status_text = status_map.get(file_info['status'], file_info['status'])
-            
-            is_open_in_sw = "—"
-            for open_f in self.last_open_files:
-                if open_f.lower() == file_info['file'].lower():
-                    is_open_in_sw = "🟢 Open"
-                    break
-                    
+            is_open_in_sw = "🟢 Open" if file_info['file'].lower() in open_lower_set else "—"
             owner_text = file_info['locked_by'] if file_info['locked'] else "—"
             
             # Display file path with \ separator
@@ -4651,7 +4680,7 @@ a:hover {{ text-decoration: underline; }}
                 owner_text
             ))
             
-            if file_info['file'] in selected_paths:
+            if file_info['file'] in selected_set:
                 self.tree.selection_add(new_item)
  
         # Update the selected count label
@@ -6169,8 +6198,11 @@ a:hover {{ text-decoration: underline; }}
                 
     @queue_during_bg_tasks
     def refresh_history(self):
-        for item in self.hist_tree.get_children():
-            self.hist_tree.delete(item)
+        if getattr(self, 'is_refreshing_history', False):
+            return
+        children = self.hist_tree.get_children()
+        if children:
+            self.hist_tree.delete(*children)
         self._history_commit_map = {}
         if hasattr(self, "btn_hist_desc"):
             self.btn_hist_desc.config(text="Description")
@@ -6178,28 +6210,44 @@ a:hover {{ text-decoration: underline; }}
             
         if not self.git_service.is_git_repo():
             return
-            
-        try:
-            current_hash = self.git_service.get_current_commit_hash()
-            history = self.git_service.get_history()
-            for commit in history:
-                tags = ()
-                if current_hash and commit['hash'] == current_hash:
-                    tags = ("current_commit",)
 
-                summary_line = commit.get('summary')
-                if summary_line is None:
-                    summary_line, _ = GitService.split_commit_message(commit.get('message', ''))
+        self.is_refreshing_history = True
 
-                item_id = self.hist_tree.insert("", "end", values=(
-                    commit['hash'],
-                    commit['author'],
-                    commit['date'],
-                    summary_line,
-                ), tags=tags)
-                self._history_commit_map[item_id] = commit
-        except Exception as e:
-            self.write_log(f"Failed to retrieve history: {e}", "error")
+        def run():
+            try:
+                current_hash = self.git_service.get_current_commit_hash()
+                history = self.git_service.get_history()
+
+                def update_gui():
+                    ch = self.hist_tree.get_children()
+                    if ch:
+                        self.hist_tree.delete(*ch)
+                    self._history_commit_map = {}
+                    for commit in history:
+                        tags = ()
+                        if current_hash and commit['hash'] == current_hash:
+                            tags = ("current_commit",)
+
+                        summary_line = commit.get('summary')
+                        if summary_line is None:
+                            summary_line, _ = GitService.split_commit_message(commit.get('message', ''))
+
+                        item_id = self.hist_tree.insert("", "end", values=(
+                            commit['hash'],
+                            commit['author'],
+                            commit['date'],
+                            summary_line,
+                        ), tags=tags)
+                        self._history_commit_map[item_id] = commit
+
+                self.task_queue.put(('callback', None, update_gui))
+            except Exception as e:
+                err_msg = str(e)
+                self.task_queue.put(('callback', None, lambda m=err_msg: self.write_log(f"Failed to retrieve history: {m}", "error")))
+            finally:
+                self.is_refreshing_history = False
+
+        threading.Thread(target=run, daemon=True).start()
 
     def on_history_select(self, event=None):
         if not hasattr(self, "btn_hist_desc"):
@@ -6562,16 +6610,20 @@ a:hover {{ text-decoration: underline; }}
 
     @queue_during_bg_tasks
     def sync_repository(self, on_success_callback=None, silent=False):
-        # --- Step 1: Check for open SolidWorks files (runs in GUI thread) ---
-        try:
-            open_docs = self.sw_service.get_all_open_documents()
-        except Exception:
-            open_docs = []
-
-        if open_docs:
-            if silent:
+        # --- Step 1: Check for open SolidWorks files ---
+        if silent:
+            # Fast non-blocking check on GUI thread; full COM check runs inside worker thread
+            if getattr(self, 'last_open_files', None):
                 self.write_log("Auto Sync aborted: SolidWorks files are currently open.", "warning")
                 return
+            open_docs = []
+        else:
+            try:
+                open_docs = self.sw_service.get_all_open_documents()
+            except Exception:
+                open_docs = []
+
+        if open_docs:
                 
             # Build file list summary for the dialog
             file_list = "\n".join(
@@ -6763,6 +6815,21 @@ a:hover {{ text-decoration: underline; }}
             self.btn_cleanup_lfs.state(["disabled"])
         
         def run():
+            if silent:
+                try:
+                    bg_open_docs = self.sw_service.get_all_open_documents()
+                except Exception:
+                    bg_open_docs = []
+                if bg_open_docs:
+                    def abort_silent():
+                        self.btn_sync.config(text="Get Latest Version (Sync)")
+                        self.btn_sync.state(["!disabled"])
+                        if hasattr(self, 'btn_cleanup_lfs'):
+                            self.btn_cleanup_lfs.state(["!disabled"])
+                        self.write_log("Auto Sync aborted: SolidWorks files are currently open.", "warning")
+                    self.task_queue.put(('callback', None, abort_silent))
+                    return
+
             self.increment_tasks()
             try:
                 # --- Step 0: keep the separate SolidWorks template/library/settings
@@ -7212,23 +7279,15 @@ a:hover {{ text-decoration: underline; }}
             self.write_log(f"The current branch is '{current}'. Cannot merge default branch into itself.", "info")
             return
 
-        # Verify the detected default branch exists locally or on origin
+        # Verify the detected default branch exists locally (origin fallback runs in worker thread)
         try:
             branches = [b.name for b in self.git_service.repo.branches]
         except Exception:
             branches = []
         source = default if default in branches else None
-        if not source:
-            try:
-                remote_tip = self.git_service.get_branch_tip_commit(f"origin/{default}")
-                if remote_tip:
-                    self.git_service._run_lfs_cmd(["git", "branch", "-f", default, f"origin/{default}"])
-                    source = default
-            except Exception:
-                pass
-        if not source:
-            self.write_log("Local 'main' or 'master' branch does not exist.", "error")
-            return
+        need_origin_default = source is None
+        if need_origin_default:
+            source = default
 
         if confirm:
             ans = messagebox.askyesno(
@@ -7251,8 +7310,13 @@ a:hover {{ text-decoration: underline; }}
                         try:
                             self.git_service._run_lfs_cmd(["git", "branch", "-f", source, f"origin/{source}"])
                         except Exception:
-                            pass
+                            if need_origin_default:
+                                self.write_log("Local 'main' or 'master' branch does not exist.", "error")
+                                return
                     except Exception as fetch_e:
+                        if need_origin_default and not self.git_service.get_branch_tip_commit(source):
+                            self.write_log("Local 'main' or 'master' branch does not exist.", "error")
+                            return
                         self.write_log(f"Remote fetch failed ({fetch_e}). Proceeding with local data...", "warning")
 
                     # --- Version comparison: skip merge if current branch already contains remote source ---
@@ -9046,6 +9110,7 @@ finally:
         try:
             while True:
                 msg_type, content, callback = self.task_queue.get_nowait()
+                became_idle = False
                 
                 # Update bg_tasks_count first
                 if msg_type == 'bg_task_start':
@@ -9056,14 +9121,12 @@ finally:
                 elif msg_type == 'bg_task_end':
                     self.bg_tasks_count = max(0, self.bg_tasks_count - 1)
                     if self.bg_tasks_count == 0:
+                        became_idle = True
                         self.lbl_status_indicator.config(text="● Idle", fg="#10b981")
                         self.update_terminate_btn_state(False)
-                        if self.pending_button_tasks:
-                            next_task = self.pending_button_tasks.pop(0)
-                            self.after(10, next_task)
                 
-                # Only restore button states when no background tasks are running
-                if self.bg_tasks_count == 0:
+                # Restore button states only when transitioning from Working -> Idle
+                if became_idle and self.bg_tasks_count == 0:
                     is_repo = self.git_service.is_git_repo()
                     self.btn_lock.config(text="Lock")
                     if is_repo:
@@ -9080,7 +9143,7 @@ finally:
                         self.btn_discard.state(["!disabled"])
                         if hasattr(self, 'btn_clone'):
                             self.btn_clone.state(["!disabled"])
-            # Re-adjust Lock/Unlock/Discard buttons based on file list status
+                        # Re-adjust Lock/Unlock/Discard buttons based on file list status
                         self.update_button_states_by_file_list()
                     else:
                         self.btn_lock.state(["disabled"])
@@ -9104,6 +9167,9 @@ finally:
                     self.btn_edrawings.state(["!disabled"])
                     self.btn_solidworks.state(["!disabled"])
                     self.on_file_selected_change()
+                    if self.pending_button_tasks:
+                        next_task = self.pending_button_tasks.pop(0)
+                        self.after(10, next_task)
                 
                 if msg_type == 'success':
                     self.write_log(content, "success")
@@ -9135,16 +9201,45 @@ finally:
             
         self.after(100, self.process_queue)
 
+    @staticmethod
+    def _compute_dir_size_fast(root_path):
+        """Iterative os.scandir directory size sum (much faster than os.walk + os.path.getsize on Windows)."""
+        total = 0
+        stack = [root_path]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                total += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        return total
+
     def _monitor_sw_loop(self):
         """Runs in a background thread to poll SolidWorks active files without blocking UI thread."""
         # Initialize counter so the very first cycle always fetches locks
         # (cleans up phantom locks from a previous session immediately on startup).
         lock_fetch_counter = 10
+        last_locks_snapshot = None
+        last_repo_path_norm = None
         while self.sw_monitor_active:
             try:
                 open_docs = self.sw_service.get_all_open_documents()
                 current_open_files = set()
                 repo_path_norm = os.path.abspath(self.git_service.repo_path).replace("\\", "/")
+                if repo_path_norm != last_repo_path_norm:
+                    last_locks_snapshot = None
+                    lock_fetch_counter = 10
+                    last_repo_path_norm = repo_path_norm
                 
                 # 1. Resolve relative paths of open files in repo
                 for doc in open_docs:
@@ -9162,15 +9257,22 @@ finally:
 
                 # 2. Fetch locks:
                 #    - Always when the set of open files changes (for auto-lock/unlock decisions)
-                #    - Periodically (every ~30s) for reconciliation and phantom lock cleanup
+                #    - Periodically (every ~30-60s) for reconciliation and phantom lock cleanup
                 lock_fetch_counter += 1
                 should_fetch_locks = (curr_open_lower != last_open_lower) or (lock_fetch_counter >= 10)
                 if should_fetch_locks:
                     lock_fetch_counter = 0
                 locks = {}
+                locks_changed = False
                 if should_fetch_locks:
                     try:
                         locks = self.git_service.get_lfs_locks()
+                        locks_snapshot = {
+                            k.lower().replace("\\", "/"): (v.get('owner'), bool(v.get('is_ours')))
+                            for k, v in locks.items()
+                        }
+                        locks_changed = (last_locks_snapshot is None) or (locks_snapshot != last_locks_snapshot)
+                        last_locks_snapshot = locks_snapshot
                     except Exception as e:
                         print(f"Error fetching LFS locks: {e}")
                 
@@ -9380,34 +9482,45 @@ finally:
                     threading.Thread(target=batch_auto_unlock, daemon=True).start()
 
                 # 7. Build status message/dictionary for Dashboard
+                prev_sw_running = getattr(self, '_sw_is_running', False)
                 is_active = self.sw_service._get_sw_app() is not None
+                self._sw_is_running = is_active
+                if is_active and not prev_sw_running and hasattr(self, "bg_diff_worker"):
+                    self.bg_diff_worker._sw_not_running_until = 0.0
+                    self.bg_diff_worker._wake_event.set()
                 active_text = "Active" if is_active else "Inactive"
                 total_files = len(self.files_data) if getattr(self, 'files_data', None) else 0
                 num_open = len(open_docs) if open_docs else 0
                 num_locked = sum(1 for f in self.files_data if f.get('locked')) if getattr(self, 'files_data', None) else 0
                 
-                # Calculate Repository Size
-                repo_size = 0
-                try:
-                    for dirpath, dirnames, filenames in os.walk(self.git_service.repo_path):
-                        for f in filenames:
-                            fp = os.path.join(dirpath, f)
-                            if not os.path.islink(fp):
-                                repo_size += os.path.getsize(fp)
-                except Exception as e:
-                    print(f"Error walking repo path for size: {e}")
+                # Calculate Repository Size (throttled: initial, repo change, or every >=120s on Dashboard)
+                now_mono = time.monotonic()
+                need_size_refresh = (
+                    getattr(self, '_cached_repo_size_path', '') != repo_path_norm
+                    or getattr(self, '_cached_repo_size_time', 0.0) == 0.0
+                    or (
+                        now_mono - getattr(self, '_cached_repo_size_time', 0.0) >= 120.0
+                        and getattr(self, 'current_view_index', 0) == 0
+                    )
+                )
+                if need_size_refresh:
+                    repo_size = self._compute_dir_size_fast(self.git_service.repo_path)
 
-                def format_size(size_in_bytes):
-                    if size_in_bytes < 1024:
-                        return f"{size_in_bytes} B"
-                    elif size_in_bytes < 1024 * 1024:
-                        return f"{size_in_bytes / 1024:.2f} KB"
-                    elif size_in_bytes < 1024 * 1024 * 1024:
-                        return f"{size_in_bytes / (1024 * 1024):.2f} MB"
-                    else:
-                        return f"{size_in_bytes / (1024 * 1024 * 1024):.2f} GB"
+                    def format_size(size_in_bytes):
+                        if size_in_bytes < 1024:
+                            return f"{size_in_bytes} B"
+                        elif size_in_bytes < 1024 * 1024:
+                            return f"{size_in_bytes / 1024:.2f} KB"
+                        elif size_in_bytes < 1024 * 1024 * 1024:
+                            return f"{size_in_bytes / (1024 * 1024):.2f} MB"
+                        else:
+                            return f"{size_in_bytes / (1024 * 1024 * 1024):.2f} GB"
 
-                repo_size_str = format_size(repo_size)
+                    self._cached_repo_size_str = format_size(repo_size)
+                    self._cached_repo_size_time = now_mono
+                    self._cached_repo_size_path = repo_path_norm
+
+                repo_size_str = self._cached_repo_size_str
 
                 # Get first commit info (cached — only fetch once or when repo changes)
                 if not hasattr(self, '_cached_repo_start') or self._cached_repo_start is None:
@@ -9430,17 +9543,21 @@ finally:
                     'repo_start': repo_start_str
                 }
                 
-                # Update status label
-                # Trigger refresh when:
-                #   - The set of open files changed (comparing normalized sets case-insensitively)
-                #   - Locks were fetched this cycle (periodic lock reconciliation may have changed lock state)
-                if curr_open_lower != last_open_lower or should_fetch_locks:
+                # Update status label & refresh file list ONLY when state actually changed
+                open_changed = (curr_open_lower != last_open_lower)
+                callback_fn = None
+                if open_changed:
                     if self.bg_tasks_count == 0:
-                        self.task_queue.put(('sw_status', status_data, self.refresh_file_list))
-                    else:
-                        self.task_queue.put(('sw_status', status_data, None))
-                else:
-                    self.task_queue.put(('sw_status', status_data, None))
+                        preloaded = locks if should_fetch_locks else None
+                        callback_fn = lambda lks=preloaded: self.refresh_file_list(preloaded_locks=lks)
+                elif locks_changed:
+                    if self.bg_tasks_count == 0:
+                        if not getattr(self, 'files_data', None):
+                            callback_fn = lambda lks=locks: self.refresh_file_list(preloaded_locks=lks)
+                        else:
+                            callback_fn = lambda lks=locks: self._apply_locks_to_files_data(lks)
+
+                self.task_queue.put(('sw_status', status_data, callback_fn))
                 
                 # 6. Save current set for next iteration
                 self.last_open_files = current_open_files
