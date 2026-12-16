@@ -315,507 +315,6 @@ class MultiConflictResolutionDialog(tk.Toplevel):
         self.destroy()
 
 
-class FileCommitHistoryDialog(tk.Toplevel):
-    def __init__(self, parent, file_rel_path):
-        super().__init__(parent)
-        self.parent = parent
-        self.file_rel_path = file_rel_path
-        self.title(f"Commit History - {os.path.basename(file_rel_path)}")
-        self.geometry("700x450")
-        self.configure(bg="#f3f4f6")
-        self.transient(parent)
-        self.grab_set()
-        
-        self.selected_commit = None
-        self.cancel_event = threading.Event()
-        
-        # UI Layout
-        # Top Label
-        lbl = ttk.Label(self, text=f"File: {file_rel_path}\nSelect a commit to compare with the current version:", 
-                        justify="left", style="TLabel", font="TkDefaultFont")
-        lbl.pack(padx=16, fill="x", pady=(16, 8))
-        
-        # Table Container (Frame)
-        tbl_frame = ttk.Frame(self, style="TFrame")
-        tbl_frame.pack(padx=16, pady=8, fill="both", expand=True)
-        
-        # Treeview Scrollbar
-        self.scrollbar = ttk.Scrollbar(tbl_frame, orient="vertical")
-        self.scrollbar.pack(side="right", fill="y")
-        
-        # Treeview Table
-        self.tree = ttk.Treeview(
-            tbl_frame,
-            columns=("commit", "date", "author", "message"),
-            show="headings",
-            selectmode="browse",
-            yscrollcommand=self.scrollbar.set
-        )
-        self.scrollbar.config(command=self.tree.yview)
-        
-        self.tree.heading("commit", text="Commit")
-        self.tree.heading("date", text="Date")
-        self.tree.heading("author", text="Author")
-        self.tree.heading("message", text="Message")
-        
-        self.tree.column("commit", width=90, minwidth=70, stretch=False, anchor="center")
-        self.tree.column("date", width=150, minwidth=120, stretch=False, anchor="center")
-        self.tree.column("author", width=100, minwidth=80, stretch=False, anchor="center")
-        self.tree.column("message", width=300, minwidth=150, stretch=True)
-        
-        self.tree.pack(side="left", fill="both", expand=True)
-        
-        # Tree selection binding
-        self.tree.bind("<<TreeviewSelect>>", self.on_selection_change)
-        
-        # Status / Progress Label
-        self.lbl_status = ttk.Label(self, text="Loading commit history...", style="TLabel", font="TkDefaultFont")
-        self.lbl_status.pack(padx=16, pady=4, fill="x")
-        
-        # Bottom Buttons Frame
-        btn_frm = ttk.Frame(self, style="TFrame")
-        btn_frm.pack(padx=16, pady=16, fill="x", side="bottom")
-        
-        self.btn_diff = ttk.Button(btn_frm, text="Diff", style="Primary.TButton", command=self.on_diff)
-        self.btn_diff.state(["disabled"])
-        self.btn_diff.pack(side="right", padx=(8, 0))
-        
-        self.btn_exit = ttk.Button(btn_frm, text="Exit", command=self.on_exit)
-        self.btn_exit.pack(side="right")
-        
-        # Center the window
-        self.update_idletasks()
-        x = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
-        y = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
-        self.geometry(f"+{x}+{y}")
-        
-        self.protocol("WM_DELETE_WINDOW", self.on_exit)
-        
-        # Fetch history in background thread
-        self.history_thread = threading.Thread(target=self._fetch_history, daemon=True)
-        self.history_thread.start()
-        
-    def _fetch_history(self):
-        try:
-            repo = self.parent.git_service.repo
-            if not repo:
-                raise RuntimeError("Git repository not loaded.")
-                
-            commit_list = []
-            for commit in repo.iter_commits(paths=self.file_rel_path):
-                if self.cancel_event.is_set():
-                    return
-                commit_list.append({
-                    "hexsha": commit.hexsha,
-                    "short_sha": commit.hexsha[:7],
-                    "author": commit.author.name,
-                    "date": commit.authored_datetime.strftime("%Y-%m-%d %H:%M:%S") if commit.authored_datetime else "",
-                    "message": commit.summary
-                })
-                
-            if not self.cancel_event.is_set():
-                self.after(0, lambda: self._populate_table(commit_list))
-        except Exception as e:
-            if not self.cancel_event.is_set():
-                self.after(0, lambda: self._show_error(str(e)))
-                
-    def _populate_table(self, commit_list):
-        self.lbl_status.pack_forget()
-        if not commit_list:
-            self.lbl_status.config(text="No commits found for this file.")
-            self.lbl_status.pack(padx=16, pady=4, fill="x")
-            return
-            
-        for c in commit_list:
-            self.tree.insert("", "end", values=(c["short_sha"], c["date"], c["author"], c["message"]), tags=(c["hexsha"],))
-            
-    def _show_error(self, err_msg):
-        self.lbl_status.config(text=f"Error loading history: {err_msg}", foreground="#ef4444")
-        
-    def on_selection_change(self, event=None):
-        selected = self.tree.selection()
-        if selected:
-            self.btn_diff.state(["!disabled"])
-        else:
-            self.btn_diff.state(["disabled"])
-            
-    def on_diff(self):
-        selected = self.tree.selection()
-        if not selected:
-            return
-        tags = self.tree.item(selected[0], "tags")
-        if not tags:
-            return
-        hexsha = tags[0]
-        
-        self.btn_diff.state(["disabled"])
-        # Keep Exit button enabled so the user can cancel/close the dialog while running
-        self.lbl_status.config(text="Running Visual Diff in SolidWorks... Please wait.", foreground="#2563eb")
-        
-        # Spawn thread for diff
-        diff_thread = threading.Thread(target=self._run_visual_diff, args=(hexsha,), daemon=True)
-        diff_thread.start()
-        
-    def _run_visual_diff(self, hexsha):
-        import pythoncom
-        import win32com.client
-        import shutil
-        import subprocess
-        import os
-        import time
-
-        # Initialize COM for this thread
-        pythoncom.CoInitialize()
-
-        try:
-            # 1. Setup paths
-            backup_dir = os.path.normpath(os.path.join(self.parent.workspace_path, ".backup"))
-            os.makedirs(backup_dir, exist_ok=True)
-
-            # Normalize path for git show (must be relative to repo and use forward slashes)
-            git_file_path = self.file_rel_path
-            if os.path.isabs(git_file_path):
-                git_file_path = os.path.relpath(git_file_path, self.parent.workspace_path)
-            git_file_path = git_file_path.replace("\\", "/")
-
-            base, ext = os.path.splitext(os.path.basename(git_file_path))
-            ext_lower = ext.lower()
-
-            ours_temp_path = os.path.join(backup_dir, f"{base}_OURS{ext}")
-            theirs_temp_path = os.path.join(backup_dir, f"{base}_THEIRS{ext}")
-
-            # Remove previous temp files if they exist
-            for temp_file in [ours_temp_path, theirs_temp_path]:
-                if os.path.exists(temp_file):
-                    try:
-                        os.remove(temp_file)
-                    except Exception:
-                        pass
-
-            # 2. Copy OURS (current version)
-            src_ours = os.path.normpath(os.path.join(self.parent.workspace_path, self.file_rel_path))
-            shutil.copy2(src_ours, ours_temp_path)
-
-            # 3. Extract THEIRS (selected commit version)
-            git_path = "git"
-            if hasattr(self.parent.git_service, 'git_path') and self.parent.git_service.git_path:
-                if os.path.exists(self.parent.git_service.git_path):
-                    git_path = self.parent.git_service.git_path
-
-            cmd = [git_path, "show", f"{hexsha}:{git_file_path}"]
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.parent.workspace_path)
-            if res.returncode != 0:
-                raise RuntimeError(f"Git show failed: {res.stderr.decode('utf-8', errors='replace')}")
-
-            data = res.stdout
-            if data.startswith(b"version https://git-lfs"):
-                # Smudge LFS
-                smudge_cmd = [git_path, "lfs", "smudge"]
-                res_smudge = subprocess.run(smudge_cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.parent.workspace_path)
-                if res_smudge.returncode == 0:
-                    data = res_smudge.stdout
-                else:
-                    print(f"Warning: git lfs smudge failed: {res_smudge.stderr.decode('utf-8')}")
-
-            with open(theirs_temp_path, "wb") as f:
-                f.write(data)
-
-            if self.cancel_event.is_set():
-                return
-
-            # 4. Connect to SolidWorks (auto-launch if not running)
-            print("Connecting to SolidWorks...", flush=True)
-            sw_app = None
-
-            # 4-A. Try to bind to an already-running instance
-            try:
-                raw_sw = win32com.client.GetActiveObject("SldWorks.Application")
-                try:
-                    import win32com.client.dynamic
-                    sw_app = win32com.client.dynamic.Dispatch(raw_sw)
-                except Exception:
-                    sw_app = win32com.client.Dispatch(raw_sw)
-                print("Bound to existing SolidWorks instance.", flush=True)
-            except Exception:
-                pass
-
-            # 4-B. If not found, launch the configured SLDWORKS.exe and poll ROT up to 60 s
-            if sw_app is None:
-                try:
-                    sldworks_exe = self.parent.load_solidworks_path()
-                except Exception:
-                    sldworks_exe = r"C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\SLDWORKS.exe"
-                try:
-                    sldworks_exe = os.path.abspath(os.path.expandvars(sldworks_exe))
-                except Exception:
-                    pass
-                if os.path.exists(sldworks_exe):
-                    print(f"SolidWorks not running - launching: {sldworks_exe}", flush=True)
-                    self.after(0, lambda: self.lbl_status.config(
-                        text="SolidWorks is launching... Please wait a moment.", foreground="#f59e0b"))
-                    try:
-                        import subprocess as _subprocess
-                        _subprocess.Popen([sldworks_exe])
-                        _poll_timeout = 60.0
-                        _poll_start = time.time()
-                        while time.time() - _poll_start < _poll_timeout:
-                            if self.cancel_event.is_set():
-                                return
-                            try:
-                                raw_sw = win32com.client.GetActiveObject("SldWorks.Application")
-                                try:
-                                    import win32com.client.dynamic
-                                    sw_app = win32com.client.dynamic.Dispatch(raw_sw)
-                                except Exception:
-                                    sw_app = win32com.client.Dispatch(raw_sw)
-                                print("SolidWorks launched and bound successfully.", flush=True)
-                                break
-                            except Exception:
-                                time.sleep(0.5)
-                    except Exception as _launch_err:
-                        print(f"Failed to launch SolidWorks: {_launch_err}", flush=True)
-                else:
-                    print(
-                        f"Configured SolidWorks executable not found: {sldworks_exe}. "
-                        "Check 'solidworks_path' in config.json.",
-                        flush=True,
-                    )
-
-            # 4-C. Fallback: GetObject
-            if sw_app is None:
-                try:
-                    raw_sw = win32com.client.GetObject(Class="SldWorks.Application")
-                    try:
-                        import win32com.client.dynamic
-                        sw_app = win32com.client.dynamic.Dispatch(raw_sw)
-                    except Exception:
-                        sw_app = win32com.client.Dispatch(raw_sw)
-                    print("Bound via GetObject fallback.", flush=True)
-                except Exception:
-                    pass
-
-            if sw_app is None:
-                raise RuntimeError(
-                    "Could not start or bind to SOLIDWORKS.\n"
-                    "Please launch SOLIDWORKS manually and retry.\n"
-                    "(Could not start or bind to SOLIDWORKS. Please launch it manually and retry.)"
-                )
-
-            sw_app.Visible = True
-
-            # 5. Determine document type
-            if ext_lower == ".sldprt":
-                doc_type = 1  # swDocPART
-            elif ext_lower == ".slddrw":
-                doc_type = 3  # swDocDRAWING
-            else:
-                raise ValueError(f"Unsupported file extension for diff: {ext}")
-
-            # 6. Open both files in SolidWorks
-            # When opening .backup/ copies via the Diff button, block any files linked
-            # via external references from being loaded together.
-            #
-            # [Mechanism]
-            #  - swOpenDocOptions_Silent (1)                       : ignore popups/warnings
-            #  - swOpenDocOptions_IgnoreActivationAndSuppression (64):
-            #      suppresses automatic activation/loading of parent assemblies when
-            #      opening parts/drawings.
-            #      (Depending on the SolidWorks version, this is equivalent to
-            #       swOpenDocOptions_DismissExternalReferences at the same value 0x40,
-            #       used to suppress automatic parent loading.)
-            #  - swOpenDocOptions_AutoMissingComponentResolve (128)  : missing component fallback
-            #  - swOpenDocOptions_LoadModel (32) [for drawings]     : loads the model
-            #      referenced by the drawing into memory. For Diff, this flag is omitted so
-            #      only "cached views" are shown and the referenced sldprt is not loaded.
-            #
-            # [Key] Flags alone cannot block loading of external reference files.
-            #  OpenDoc6 must be called while the user preference swLoadExternalReferences
-            #  (number 242) is set to 0 (None) for SolidWorks to not load external
-            #  reference files at all. (Same approach as sw_export_runner.py in this project.)
-            #  After the call, the original preference value must be restored.
-            #
-            # swUserPreferences_e:
-            #   242 = swLoadExternalReferences
-            #     0 = swLoadExternalReferences_None  (do not load external references)
-            #     1 = swLoadExternalReferences_All   (load all references)
-            REF_PREF_SW_LOAD_EXT_REFS = 242
-            REF_PREF_VAL_NONE = 0
-
-            SW_OPT_SILENT = 1
-            SW_OPT_IGNORE_ACTIVATION = 64   # DismissExternalReferences / IgnoreActivationAndSuppression
-            SW_OPT_AUTO_MISSING = 128
-
-            def open_document(file_path):
-                print(f"Opening in SolidWorks (external references blocked): {file_path}", flush=True)
-                error   = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-                warning = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-
-                # Drawing (.slddrw): remove LoadModel(32) → do not load the referenced
-                #   model; display only cached view data. Includes parent auto-load
-                #   suppression (64).
-                if doc_type == 3:    # swDocDRAWING
-                    open_options = SW_OPT_SILENT | SW_OPT_IGNORE_ACTIVATION | SW_OPT_AUTO_MISSING
-                elif doc_type == 1:  # swDocPART
-                    open_options = SW_OPT_SILENT | SW_OPT_IGNORE_ACTIVATION | SW_OPT_AUTO_MISSING
-                else:
-                    open_options = SW_OPT_SILENT | SW_OPT_IGNORE_ACTIVATION | SW_OPT_AUTO_MISSING
-
-                # Set user preference 242 to 0 (None) to block external reference loading
-                orig_ext_ref_pref = None
-                try:
-                    orig_ext_ref_pref = sw_app.GetUserPreferenceIntegerValue(REF_PREF_SW_LOAD_EXT_REFS)
-                    sw_app.SetUserPreferenceIntegerValue(REF_PREF_SW_LOAD_EXT_REFS, REF_PREF_VAL_NONE)
-                except Exception as pe:
-                    print(f"Warning: failed to set swLoadExternalReferences=None: {pe}", flush=True)
-
-                model = None
-                try:
-                    model = sw_app.OpenDoc6(file_path, doc_type, open_options, "", error, warning)
-                finally:
-                    # Restore original preference value immediately after OpenDoc6 call
-                    if orig_ext_ref_pref is not None:
-                        try:
-                            sw_app.SetUserPreferenceIntegerValue(REF_PREF_SW_LOAD_EXT_REFS, orig_ext_ref_pref)
-                        except Exception:
-                            pass
-
-                if not model:
-                    raise RuntimeError(
-                        f"Failed to open document in SolidWorks: "
-                        f"{os.path.basename(file_path)} (Error={error.value})"
-                    )
-                return model
-
-            ours_path = os.path.normpath(ours_temp_path)
-            theirs_path = os.path.normpath(theirs_temp_path)
-
-            open_document(ours_path)
-            open_document(theirs_path)
-
-            # 7. Show info popup
-            if not self.cancel_event.is_set():
-                if ext_lower == ".sldprt":
-                    msg = "Use Tools > Compare > Geometry menu to compare."
-                else:  # .slddrw
-                    msg = "Use Tools > Compare > Draw Compare menu to compare."
-                self.after(0, lambda m=msg: self._on_diff_success_with_msg(m))
-
-        except Exception as e:
-            import traceback
-            tb = traceback.format_exc()
-            print(f"Error in visual diff:\n{tb}", flush=True)
-            if not self.cancel_event.is_set():
-                self.after(0, lambda _e=str(e), _tb=tb: self._on_diff_error(f"{_e}\n\n{_tb}"))
-
-        finally:
-            pythoncom.CoUninitialize()
-
-    def _on_diff_success_with_msg(self, msg):
-        """Called when both files are opened in SolidWorks for manual comparison."""
-        self.lbl_status.config(text="Visual Diff ready.", foreground="#10b981")
-        self.btn_diff.state(["!disabled"])
-        self.btn_exit.state(["!disabled"])
-        messagebox.showinfo("Visual Diff", msg, parent=self)
-
-    def _on_diff_error(self, err_msg):
-        self.lbl_status.config(text="Visual Diff failed.", foreground="#ef4444")
-        self.btn_diff.state(["!disabled"])
-        self.btn_exit.state(["!disabled"])
-        messagebox.showerror("Visual Diff Error", err_msg, parent=self)
-        
-    def on_exit(self):
-        self.cancel_event.set()
-        self.grab_release()
-        
-        # Clean up any temporary files registered for cleanup
-        if hasattr(self, 'temp_files_to_clean'):
-            for path in self.temp_files_to_clean:
-                if path and os.path.exists(path):
-                    try:
-                        os.remove(path)
-                    except Exception:
-                        pass
-                        
-        self.destroy()
-
-
-class DrawingDiffResultsDialog(tk.Toplevel):
-    def __init__(self, parent, diff_images):
-        super().__init__(parent)
-        self.parent = parent
-        self.diff_images = diff_images
-        self.title("Drawing Diff Results")
-        self.geometry("500x350")
-        self.configure(bg="#f3f4f6")
-        self.transient(parent)
-        self.grab_set()
-        
-        # Header Label
-        lbl_title = ttk.Label(self, text="Drawing Comparison Results", font=("TkDefaultFont", 12, "bold"), background="#f3f4f6")
-        lbl_title.pack(anchor="w", padx=16, pady=(16, 4))
-        
-        lbl_desc = ttk.Label(self, text="Select a page to view the comparison image (Red highlights show differences):", font=("TkDefaultFont", 9), background="#f3f4f6", foreground="#4b5563")
-        lbl_desc.pack(anchor="w", padx=16, pady=(0, 12))
-        
-        # Frame for Listbox and scrollbar
-        list_frame = ttk.Frame(self)
-        list_frame.pack(fill="both", expand=True, padx=16, pady=4)
-        
-        scrollbar = ttk.Scrollbar(list_frame, orient="vertical")
-        scrollbar.pack(side="right", fill="y")
-        
-        self.listbox = tk.Listbox(
-            list_frame, 
-            yscrollcommand=scrollbar.set, 
-            font=("TkDefaultFont", 10),
-            bg="#ffffff",
-            fg="#1f2937",
-            selectbackground="#059669",
-            selectforeground="#ffffff",
-            relief="flat",
-            borderwidth=1
-        )
-        self.listbox.pack(side="left", fill="both", expand=True)
-        scrollbar.config(command=self.listbox.yview)
-        
-        # Populate Listbox
-        for img in self.diff_images:
-            name = os.path.basename(img)
-            self.listbox.insert("end", name)
-            
-        self.listbox.bind("<Double-Button-1>", self.on_view_selected)
-        
-        # Bottom Button Frame
-        btn_frm = ttk.Frame(self)
-        btn_frm.pack(fill="x", side="bottom", padx=16, pady=16)
-        
-        btn_view = ttk.Button(btn_frm, text="View Image", command=self.on_view_selected, style="Primary.TButton")
-        btn_view.pack(side="right", padx=(8, 0))
-        
-        btn_close = ttk.Button(btn_frm, text="Close", command=self.destroy)
-        btn_close.pack(side="right")
-        
-        # Center the window relative to parent
-        self.update_idletasks()
-        x = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
-        y = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
-        self.geometry(f"+{x}+{y}")
-        
-    def on_view_selected(self, event=None):
-        selected_indices = self.listbox.curselection()
-        if not selected_indices:
-            return
-        idx = selected_indices[0]
-        img_path = self.diff_images[idx]
-        if os.path.exists(img_path):
-            try:
-                os.startfile(img_path)
-            except Exception as e:
-                messagebox.showerror("Error", f"Failed to open image view:\n{e}", parent=self)
-        else:
-            messagebox.showerror("Error", f"Image file not found:\n{img_path}", parent=self)
-
-
 class CommitDescriptionDialog(tk.Toplevel):
     """Modal dialog for editing (File Manager) or viewing (History Log) multi-line
     commit bullet descriptions while keeping tables and check-in input single-line.
@@ -2243,12 +1742,6 @@ class GIT4SWApp(tk.Tk):
                   background=[("active", "#d1d5db"), ("disabled", "#e5e7eb")],
                   foreground=[("active", "#111827"), ("disabled", "#9ca3af")])
 
-        # Diff Button Style
-        style.configure("Diff.TButton", padding=6, background="#e5e7eb", foreground="#1f2937", borderwidth=0)
-        style.map("Diff.TButton",
-                  background=[("active", "#d1d5db"), ("disabled", "#e5e7eb")],
-                  foreground=[("active", "#111827"), ("disabled", "#9ca3af")])
-
         # Progressbar (Emerald green theme)
         style.configure("Custom.Horizontal.TProgressbar",
                         thickness=14,
@@ -2872,7 +2365,7 @@ class GIT4SWApp(tk.Tk):
     # the raw config.json ("Edit" button) instead of a single-line text field.
     CONFIG_HIDDEN_KEYS = (
         "workspace_path", "auto_sync", "auto_backup_conflicts", "auto_lock",
-        "imagemagick_path", "commit_messages", "column_order",
+        "commit_messages", "column_order",
     )
 
     # Keys that belong to the "Advanced" catch-all section and are shown first there.
@@ -4146,10 +3639,6 @@ a:hover {{ text-decoration: underline; }}
         self.btn_bom = ttk.Button(actions_frm, text="BOM", style="BOM.TButton", width=5, command=self.generate_bom_action)
         self.btn_bom.state(["disabled"])
         self.btn_bom.pack(side="left", padx=4)
-        
-        self.btn_diff = ttk.Button(actions_frm, text="Diff", style="Diff.TButton", width=5, command=self.show_diff_popup)
-        self.btn_diff.state(["disabled"])
-        self.btn_diff.pack(side="left", padx=4)
         
         self.lbl_selected_count = ttk.Label(actions_frm, text="Selected: 0", style="TLabel")
         self.lbl_selected_count.pack(side="right", padx=8)
@@ -6435,10 +5924,9 @@ a:hover {{ text-decoration: underline; }}
             self.write_log(f"Failed to open browser: {e}", "error")
 
     def on_file_selected_change(self):
-        # 1. Update BOM and Diff button activation state based on selection & background task status
+        # 1. Update BOM button activation state based on selection & background task status
         selected_items = self.tree.selection()
         is_bom_enabled = False
-        is_diff_enabled = False
         
         if getattr(self, 'bg_tasks_count', 0) == 0 and len(selected_items) == 1:
             values = self.tree.item(selected_items[0], 'values')
@@ -6447,19 +5935,11 @@ a:hover {{ text-decoration: underline; }}
                 ext = os.path.splitext(filepath)[1].lower()
                 if ext == '.sldasm':
                     is_bom_enabled = True
-                if ext in ('.sldprt', '.slddrw'):
-                    is_diff_enabled = True
         
         if is_bom_enabled:
             self.btn_bom.state(["!disabled"])
         else:
             self.btn_bom.state(["disabled"])
-            
-        if hasattr(self, 'btn_diff'):
-            if is_diff_enabled:
-                self.btn_diff.state(["!disabled"])
-            else:
-                self.btn_diff.state(["disabled"])
 
         # 2. Existing view 1 CAD thumbnail preview logic
         if getattr(self, 'current_view_index', 0) != 1:
@@ -7611,18 +7091,6 @@ a:hover {{ text-decoration: underline; }}
                 return default_path
         return default_path
 
-    def load_imagemagick_path(self):
-        config_path = self.config_path
-        default_path = "C:\\Users\\dhkima\\scoop\\shims\\compare.exe"
-        if os.path.exists(config_path):
-            try:
-                with open(config_path, "r", encoding="utf-8") as f:
-                    config = json.load(f)
-                    return config.get("imagemagick_path", default_path)
-            except Exception:
-                return default_path
-        return default_path
-
     def load_solidworks_path(self):
         config_path = self.config_path
         default_path = "C:\\Program Files\\SOLIDWORKS Corp\\SOLIDWORKS\\SLDWORKS.exe"
@@ -7654,16 +7122,6 @@ a:hover {{ text-decoration: underline; }}
                 self.write_log("\n".join(errors), "error")
         else:
             self.write_log(f"eDrawings executable not found at path: {path}. Please check config.json.", "error")
-
-    def show_diff_popup(self):
-        selected_items = self.tree.selection()
-        if len(selected_items) != 1:
-            return
-        values = self.tree.item(selected_items[0], 'values')
-        if not values:
-            return
-        file_rel_path = values[0].replace("\\", "/")
-        FileCommitHistoryDialog(self, file_rel_path)
 
     @queue_during_bg_tasks
     def generate_bom_action(self):

@@ -579,7 +579,7 @@ def parse_lfs_pointer_errors(err_str):
 # ---------------------------------------------------------------------------
 # App-internal backup folder
 # ---------------------------------------------------------------------------
-# GIT4SW writes conflict / diff scratch copies into "<repo>/.backup/".  They are
+# GIT4SW writes conflict backup copies into "<repo>/.backup/".  They are
 # local working files and must never be tracked, so every code path that lists
 # or stages files filters this folder out.
 
