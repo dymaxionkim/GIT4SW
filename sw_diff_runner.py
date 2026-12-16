@@ -905,16 +905,21 @@ def _get_open_doc_paths(swApp):
     return paths
 
 
-def _open_and_extract_single(swApp, file_abs, pre_existing_paths, time_budget_sec=2.0):
+def _is_cancelled(cancel_file):
+    return bool(cancel_file and os.path.exists(cancel_file))
+
+
+def _open_and_extract_single(swApp, file_abs, pre_existing_paths, time_budget_sec=2.0, cancel_file=None):
     """Open file invisibly in ReadOnly mode, extract snapshot, and close it cleanly."""
     doc_type = _doc_type_from_path(file_abs)
     if doc_type == 0:
         raise ValueError(f"Unsupported SolidWorks extension: {file_abs}")
 
     norm_abs = os.path.normpath(file_abs).lower()
+    before_single_paths = set(pre_existing_paths) | _get_open_doc_paths(swApp)
 
     # Fast path: if the file is already open in SolidWorks, read directly without reopening/closing
-    if norm_abs in pre_existing_paths:
+    if norm_abs in before_single_paths:
         docs = _com_get(swApp, "GetDocuments") or []
         for d in docs:
             p = str(_com_get(d, "GetPathName") or "").strip()
@@ -985,18 +990,20 @@ def _open_and_extract_single(swApp, file_abs, pre_existing_paths, time_budget_se
                         pass
 
         # Close any incidental child docs that were not open prior to this call
-        try:
-            after_docs = _com_get(swApp, "GetDocuments") or []
-            for d in after_docs:
-                p = str(_com_get(d, "GetPathName") or "").strip()
-                t = str(_com_get(d, "GetTitle") or "").strip()
-                if p and os.path.normpath(p).lower() not in pre_existing_paths:
-                    try:
-                        swApp.CloseDoc(t or p)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+        # (Skip broad sweep when cancelled so we never close docs opened by a concurrent BOM/Export job.)
+        if not _is_cancelled(cancel_file):
+            try:
+                after_docs = _com_get(swApp, "GetDocuments") or []
+                for d in after_docs:
+                    p = str(_com_get(d, "GetPathName") or "").strip()
+                    t = str(_com_get(d, "GetTitle") or "").strip()
+                    if p and os.path.normpath(p).lower() not in before_single_paths:
+                        try:
+                            swApp.CloseDoc(t or p)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
 
         if invisible_set:
             try:
@@ -1033,10 +1040,12 @@ def main():
     parser.add_argument("--allow-launch", choices=["true", "false"], default="false")
     parser.add_argument("--respect-foreground", choices=["true", "false"], default="true")
     parser.add_argument("--time-budget", type=float, default=2.0, help="Per-file COM time budget in seconds")
+    parser.add_argument("--cancel-file", default=None, help="Path to cooperative cancellation sentinel file")
     args = parser.parse_args()
 
     allow_launch = (args.allow_launch == "true")
     respect_fg = (args.respect_foreground == "true")
+    cancel_file = args.cancel_file
 
     if not WIN32_AVAILABLE:
         with open(args.output_json, "w", encoding="utf-8") as f:
@@ -1046,6 +1055,11 @@ def main():
     with open(args.jobs_json, "r", encoding="utf-8") as f:
         jobs_data = json.load(f)
     jobs = jobs_data.get("jobs", [])
+
+    if _is_cancelled(cancel_file):
+        with open(args.output_json, "w", encoding="utf-8") as f:
+            json.dump({"results": {}, "error": None, "aborted_foreground": False, "aborted_cancelled": True}, f)
+        sys.exit(0)
 
     if respect_fg and is_solidworks_foreground():
         with open(args.output_json, "w", encoding="utf-8") as f:
@@ -1071,6 +1085,7 @@ def main():
 
     results = {}
     aborted_fg = False
+    aborted_cancelled = False
     try:
         try:
             swApp.SetUserPreferenceToggle(389, False)  # swShowStartupScreen
@@ -1082,6 +1097,10 @@ def main():
         for job in jobs:
             job_id = str(job["id"])
             file_abs = os.path.abspath(job["path"])
+
+            if _is_cancelled(cancel_file):
+                aborted_cancelled = True
+                break
 
             # Pause/abort gracefully if user clicked back into SolidWorks mid-batch
             if respect_fg and is_solidworks_foreground():
@@ -1098,6 +1117,7 @@ def main():
                     file_abs,
                     pre_existing_paths=pre_existing,
                     time_budget_sec=args.time_budget,
+                    cancel_file=cancel_file,
                 )
                 results[job_id] = {"ok": True, "snapshot": snap}
             except Exception as e:
@@ -1108,6 +1128,7 @@ def main():
                 "results": results,
                 "error": None,
                 "aborted_foreground": aborted_fg,
+                "aborted_cancelled": aborted_cancelled,
             }, f, ensure_ascii=False)
     finally:
         if not was_already_running:

@@ -184,6 +184,36 @@ def lookup_property(props, key_name, aliases=None):
                     return v
     return ""
 
+def _is_transient_com_error(exc):
+    """True for transient COM busy/rejected errors while SolidWorks UI or another caller settles."""
+    hresult = getattr(exc, "hresult", None)
+    if hresult in (-2147418111, -2147417846, -2146959355):  # RPC_E_CALL_REJECTED, RETRYLATER, CO_E_SERVER_EXEC_FAILURE
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in (
+        "call was rejected by callee",
+        "message filter indicated",
+        "server threw an exception",
+        "rpc_e_call_rejected",
+        "retrylater",
+    ))
+
+
+def _com_retry(fn, retries=6, delay=0.5):
+    """Invoke a SolidWorks COM call, retrying briefly on transient COM busy/rejected errors."""
+    last_exc = None
+    for attempt in range(max(1, int(retries))):
+        try:
+            return fn()
+        except Exception as e:
+            last_exc = e
+            if attempt + 1 >= retries or not _is_transient_com_error(e):
+                raise
+            time.sleep(delay)
+    if last_exc is not None:
+        raise last_exc
+
+
 def main():
     parser = argparse.ArgumentParser(description="SolidWorks Assembly BOM Extractor")
     parser.add_argument("assembly_path", help="Absolute path to the .sldasm file")
@@ -219,8 +249,13 @@ def main():
         was_already_running = detected_running
 
     model = None
+    config = None
+    root_comp = None
     all_bom_rows = []
     already_open_paths = set()
+    doc_type = 2  # swDocASSEMBLY
+    saved_toggles = {}
+    saved_ints = {}
     try:
         # --- Key fix: already_open_paths is composed only from the --open-before argument ---
         # If refreshed via GetDocuments(), files opened by the config-lookup subprocess
@@ -241,11 +276,29 @@ def main():
         # Load SolidWorks early-bound typelibs
         load_sw_typelib()
 
+        # Ensure SolidWorks is not left in DocumentVisible(False) or non-loading reference state
+        # from an interrupted background diff or previous operation, and suppress interactive dialogs.
+        try:
+            _com_retry(lambda: swApp.DocumentVisible(True, doc_type))
+        except Exception:
+            pass
+        for toggle_id, target_val in ((15, True), (119, False), (249, False)):
+            try:
+                saved_toggles[toggle_id] = swApp.GetUserPreferenceToggle(toggle_id)
+                swApp.SetUserPreferenceToggle(toggle_id, target_val)
+            except Exception:
+                pass
+        for int_id, target_val in ((246, 1), (242, 1), (243, 1), (245, 1)):
+            try:
+                saved_ints[int_id] = swApp.GetUserPreferenceIntegerValue(int_id)
+                swApp.SetUserPreferenceIntegerValue(int_id, target_val)
+            except Exception:
+                pass
+
         # Open document silently and read-only.
         # swOpenDocOptions_Silent = 1, swOpenDocOptions_ReadOnly = 2,
         # swOpenDocOptions_AutoMissingConfig = 32.
         # Note: Do not set 64 (swOpenDocOptions_OverrideDefaultLoadLightweight).
-        doc_type = 2 # swDocASSEMBLY
         options = 1 | 2 | 32
 
         all_bom_rows = []
@@ -393,15 +446,30 @@ def main():
             warning = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
 
             print(f"Opening document: {assembly_file_path}", flush=True)
-            model = swApp.OpenDoc6(assembly_file_path, doc_type, options, "", error, warning)
+            model = _com_retry(
+                lambda: swApp.OpenDoc6(assembly_file_path, doc_type, options, "", error, warning)
+            )
             if not model:
-                print("Error: Failed to open assembly document in SolidWorks.", file=sys.stderr, flush=True)
+                # Brief retry if SolidWorks just finished saving/closing the file
+                time.sleep(1.0)
+                error = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+                warning = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+                model = _com_retry(
+                    lambda: swApp.OpenDoc6(assembly_file_path, doc_type, options, "", error, warning)
+                )
+            if not model:
+                print(
+                    f"Error: Failed to open assembly document in SolidWorks "
+                    f"(error={error.value}, warning={warning.value}).",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 sys.exit(1)
 
             # Resolve lightweight components
             try:
                 print("Resolving lightweight components...", flush=True)
-                model.ResolveAllLightWeightComponents(True)
+                _com_retry(lambda: model.ResolveAllLightWeightComponents(True))
             except Exception as e:
                 print(f"Warning resolving lightweight components: {e}", flush=True)
 
@@ -443,7 +511,7 @@ def main():
                 # Try GetRootComponent3
                 try:
                     root_val = config.GetRootComponent3
-                    root_comp = root_val(True) if callable(root_val) else root_val
+                    root_comp = _com_retry(lambda: root_val(True) if callable(root_val) else root_val)
                 except Exception as e:
                     print(f"GetRootComponent3 failed: {e}. Trying GetRootComponent2...", flush=True)
 
@@ -1055,6 +1123,19 @@ def main():
                 print("BOM cleanup OK: no documents remain open.", flush=True)
         except Exception as e_close_all:
             print(f"Warning: Error during referenced docs cleanup: {e_close_all}", file=sys.stderr, flush=True)
+
+        # Restore any SolidWorks preferences modified for BOM extraction
+        if swApp:
+            for toggle_id, orig_val in saved_toggles.items():
+                try:
+                    swApp.SetUserPreferenceToggle(toggle_id, orig_val)
+                except Exception:
+                    pass
+            for int_id, orig_val in saved_ints.items():
+                try:
+                    swApp.SetUserPreferenceIntegerValue(int_id, orig_val)
+                except Exception:
+                    pass
 
         # Close SolidWorks if we launched it and it wasn't already running before the script started
         if swApp:

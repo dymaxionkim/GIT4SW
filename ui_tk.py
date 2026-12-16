@@ -4137,7 +4137,7 @@ a:hover {{ text-decoration: underline; }}
         self.btn_solidworks = ttk.Button(actions_frm, text="Solidworks", style="Primary.TButton", width=10, command=self.open_solidworks)
         self.btn_solidworks.pack(side="left", padx=4)
         
-        self.btn_orphan = ttk.Button(actions_frm, text="Orphan", style="Danger.TButton", width=8, command=self.open_orphan_dialog)
+        self.btn_orphan = ttk.Button(actions_frm, text="Orphan", style="BOM.TButton", width=8, command=self.open_orphan_dialog)
         self.btn_orphan.pack(side="left", padx=4)
 
         self.btn_export = ttk.Button(actions_frm, text="EXPORT", style="BOM.TButton", width=8, command=self.open_export_dialog)
@@ -7665,7 +7665,12 @@ a:hover {{ text-decoration: underline; }}
         file_rel_path = values[0].replace("\\", "/")
         FileCommitHistoryDialog(self, file_rel_path)
 
+    @queue_during_bg_tasks
     def generate_bom_action(self):
+        if getattr(self, 'is_bom_running', False):
+            self.write_log("⚠️ BOM extraction is already in progress.", "warning")
+            return
+
         selected_items = self.tree.selection()
         if not selected_items:
             self.write_log("⚠️ Select a SolidWorks Assembly (.sldasm) file first.", "warning")
@@ -7681,29 +7686,10 @@ a:hover {{ text-decoration: underline; }}
 
         full_path = os.path.join(self.workspace_path, filepath)
 
-        # Check if SolidWorks is running before we do anything (config query or BOM runner)
-        was_running_before = False
-        try:
-            import win32com.client
-            # SldWorks.Application is registered in ROT if SolidWorks is running
-            raw_obj = win32com.client.GetActiveObject("SldWorks.Application")
-            if raw_obj:
-                was_running_before = True
-        except:
-            pass
-        self.was_sw_running_before_bom = was_running_before
-
-        # Capture initially open files to pass to the BOM runner so it knows what to close
-        open_before_abs = []
-        for f in self.last_open_files:
-            open_before_abs.append(os.path.normpath(os.path.join(self.workspace_path, f)).lower())
-        self.sw_open_before_bom = ",".join(open_before_abs)
-
-        # Query the configurations in a background thread so the UI stays responsive
-        # while SolidWorks loads large assemblies (can take several minutes). The former
-        # synchronous query with a 30s timeout killed the subprocess mid-load and left
-        # a partially loaded document in SolidWorks, which made the BOM runner produce
-        # an empty BOM.
+        # Query SolidWorks live state & configurations in a background thread so the UI stays
+        # responsive while SolidWorks settles or loads large assemblies.
+        self.is_bom_running = True
+        self._bom_holds_bg_pause = False
         self.increment_tasks()
         self.btn_bom.state(["disabled"])
         # Suppress background monitor auto-lock while configuration query opens the assembly as ReadOnly
@@ -7711,14 +7697,69 @@ a:hover {{ text-decoration: underline; }}
         self.write_log(f"ℹ️ Querying SolidWorks configurations for {os.path.basename(filepath)}...", "info")
 
         def run_config_query():
-            config_names = self._query_sw_configurations(full_path)
+            handed_off = False
+            try:
+                # 1. Pause any active BackgroundDiffWorker COM extraction before touching SolidWorks
+                if hasattr(self, "bg_diff_worker"):
+                    self.bg_diff_worker.pause_and_wait(timeout=20.0)
+                    self._bom_holds_bg_pause = True
 
-            def after_query():
-                self._finish_bom_config_query(full_path, filepath, config_names)
+                # 2. Query live SolidWorks running status & ALL currently open documents (avoid stale last_open_files)
+                was_running_before = False
+                open_before_abs = []
+                try:
+                    import pythoncom
+                    import win32com.client
+                    import win32com.client.dynamic
+                    pythoncom.CoInitialize()
+                    try:
+                        raw_obj = win32com.client.GetActiveObject("SldWorks.Application")
+                        if raw_obj:
+                            was_running_before = True
+                            sw_live = win32com.client.dynamic.Dispatch(raw_obj)
+                            val_docs = getattr(sw_live, "GetDocuments", None)
+                            live_docs = val_docs() if callable(val_docs) else val_docs
+                            if live_docs:
+                                seen_open = set()
+                                for d in live_docs:
+                                    try:
+                                        pv = getattr(d, "GetPathName", None)
+                                        dp = pv() if callable(pv) else pv
+                                        if dp and str(dp).strip():
+                                            norm_dp = os.path.normpath(str(dp).strip()).lower()
+                                            if norm_dp not in seen_open:
+                                                seen_open.add(norm_dp)
+                                                open_before_abs.append(norm_dp)
+                                    except Exception:
+                                        pass
+                    finally:
+                        pythoncom.CoUninitialize()
+                except Exception:
+                    pass
 
-            # Re-enable the UI, then continue on the UI thread with the query result
-            self.decrement_tasks()
-            self.task_queue.put(('log', (f"ℹ️ Configuration query finished: {len(config_names)} configuration(s) found.", "info"), after_query))
+                self.was_sw_running_before_bom = was_running_before
+                self.sw_open_before_bom = ",".join(open_before_abs)
+
+                # 3. Query assembly configurations
+                config_names = self._query_sw_configurations(full_path)
+
+                def after_query():
+                    self._finish_bom_config_query(full_path, filepath, config_names)
+
+                handed_off = True
+                self.decrement_tasks()
+                self.task_queue.put(('log', (f"ℹ️ Configuration query finished: {len(config_names)} configuration(s) found.", "info"), after_query))
+            except Exception as e:
+                self.task_queue.put(('error', f"❌ BOM configuration query failed: {e}", None))
+                self.decrement_tasks()
+            finally:
+                if not handed_off:
+                    self.is_bom_running = False
+                    self.suppress_auto_lock = False
+                    if getattr(self, "_bom_holds_bg_pause", False):
+                        self._bom_holds_bg_pause = False
+                        if hasattr(self, "bg_diff_worker"):
+                            self.bg_diff_worker.resume()
 
         threading.Thread(target=run_config_query, daemon=True).start()
 
@@ -7922,7 +7963,12 @@ finally:
                 self.start_bom_runner_process(full_path, filepath, selected_config.get())
 
             def on_cancel():
+                self.is_bom_running = False
                 self.suppress_auto_lock = False
+                if getattr(self, "_bom_holds_bg_pause", False):
+                    self._bom_holds_bg_pause = False
+                    if hasattr(self, "bg_diff_worker"):
+                        self.bg_diff_worker.resume()
                 dialog.destroy()
                 self.write_log("ℹ️ BOM extraction cancelled by user.", "info")
 
@@ -8021,8 +8067,13 @@ finally:
                 self.task_queue.put(('error', f"❌ Failed to run BOM extraction: {e}", None))
             finally:
                 self.decrement_tasks()
-                # Re-enable automatic Lock suppression after BOM runner exits
+                # Re-enable automatic Lock suppression and background diff worker after BOM runner exits
+                self.is_bom_running = False
                 self.suppress_auto_lock = False
+                if getattr(self, "_bom_holds_bg_pause", False):
+                    self._bom_holds_bg_pause = False
+                    if hasattr(self, "bg_diff_worker"):
+                        self.bg_diff_worker.resume()
                 
         import threading
         threading.Thread(target=run_bom, daemon=True).start()
@@ -8998,7 +9049,12 @@ finally:
         self.write_log(f"Find Top: SolidWorks executable from config.json: {sldworks_exe}", "info")
 
         def run():
+            bg_paused = False
             try:
+                if hasattr(self, "bg_diff_worker"):
+                    self.bg_diff_worker.pause_and_wait(timeout=20.0)
+                    bg_paused = True
+
                 import subprocess
                 env_vars = os.environ.copy()
                 env_vars["PYTHONIOENCODING"] = "utf-8"
@@ -9074,6 +9130,8 @@ finally:
             except Exception as e:
                 self.task_queue.put(('error', f"❌ Find Top failed: {e}", None))
             finally:
+                if bg_paused and hasattr(self, "bg_diff_worker"):
+                    self.bg_diff_worker.resume()
                 self.decrement_tasks()
                 self.task_queue.put(('callback', None, lambda: self.btn_find_top.state(["!disabled"])))
 
