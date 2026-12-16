@@ -43,7 +43,6 @@ File-level checkout, check-in, and local modification management.
 - **Discard** — Reverts selected files to their last committed state.
 - **eDrawings** — Opens the selected CAD file in eDrawings for lightweight viewing.
 - **SolidWorks** — Opens the selected file in active SolidWorks instance.
-- **Diff** — Compare two versions of a part or drawing. Opens commit history popup; select a commit and click Diff to extract `_OURS` (current) and `_THEIRS` (selected commit) into `.backup/`, then opens both in SolidWorks with instructions for manual comparison.
 - **EXPORT** — Bulk-converts drawings, parts, assemblies to PDF/DXF/STEP/STEP_ASM with format selection, prefix filter, and output directory. Runs asynchronously in a background process. Includes watchdog (3-min timeout), UTF-8 safety, and deadlock-free cleanup.
 - **Version Description** — Text box for commit message input.
 - **Upload Selected File Version** — Commits, pushes, and uploads selected modified files; releases locks on success. Blocks if a file is open in SolidWorks or locked by another user.

@@ -29,7 +29,6 @@
 * **충돌 해결**: 다중 파일 선택 대화상자, 충돌 파일 자동 `.backup/` 백업. LFS 포인터 오류 처리.
 * **EXPORT (일괄 변환)**: `.sldprt`/`.sldasm`/`.slddrw` → PDF, DXF, STEP(AP214 컬러). 다중 포맷 동시 선택. Watchdog(180초)가 멈춘 SolidWorks 자동 재시작. 파일 기준(설정 기준 아님) 진행률.
 * **BOM 추출**: 어셈블리 재귀 탐색 → 계층 BOM Tree + 납작 Partlist를 Excel(`.xlsx`)로 저장. 억제/BOM 제외 부품 필터링. 다중 설정 선택 지원.
-* **Visual Diff (Diff 버튼)**: Git 커밋 이력 조회 후, 현재 버전(`_OURS`)과 선택한 커밋(`_THEIRS`)을 SolidWorks에서 나란히 열어 수동 비교 (파트: Geometry Compare, 도면: Draw Compare).
 * **버전 이력 및 그래프**: 커밋 더블클릭으로 워크스페이스 복원. ASCII 그래프(cmd) 또는 GitHub Network 브라우저.
 * **멀티 서버 지원**: `github.com` 및 Gitea 기반 원격 저장소를 모두 지원합니다. config의 `git_server_type`으로 선택 가능. GitHub는 PyGithub API, Gitea는 REST API v1을 사용.
 * **Find Top (최상위 어셈블리 스캐너)**: `.sldasm` 의존성 그래프를 분석하여 최상위 어셈블리(다른 어셈블리에서 참조되지 않은 파일)를 식별. `GetDocumentDependencies2` COM API 사용—파일을 열지 않고 메타데이터만 읽어 `OpenDoc6` 방식보다 수배에서 수십 배 빠름.

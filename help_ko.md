@@ -43,7 +43,6 @@ Git 워크플로우와 Git LFS 잠금을 통합하여 3D CAD 모델의 동시 �
 - **Discard** — 선택한 파일을 마지막 커밋 상태로 되돌립니다.
 - **eDrawings** — 선택한 CAD 파일을 eDrawings으로 엽니다 (경량 뷰어).
 - **SolidWorks** — 선택한 파일을 SolidWorks로 엽니다.
-- **Diff** — 파트/도면 파일의 두 버전을 비교합니다. 커밋 내역 팝업에서 선택한 커밋을 `_THEIRS`로, 현재 버전을 `_OURS`로 `.backup/`에 추출하여 SolidWorks에서 엽니다.
 - **EXPORT** — 도면/파트/어셈블리를 PDF/DXF/STEP/STEP_ASM으로 일괄 변환합니다. 비동기 백그라운드 실행. 감시 타이머(3분), UTF-8 안전 처리, 교착 상태 방지 기능 포함.
 - **Version Description** — 커밋 메시지를 입력하는 텍스트 상자.
 - **Upload Selected File Version** — 선택한 수정 파일을 커밋, 푸시, 업로드하고 잠금을 해제합니다. SolidWorks 열림 또는 타인 잠금 시 차단됩니다.

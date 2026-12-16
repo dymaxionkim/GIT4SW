@@ -43,7 +43,6 @@ GitワークフローとGit LFSロックを統合し、3D CADモデルの同時�
 - **Discard** — 選択ファイルを最終コミット状態に戻します。
 - **eDrawings** — 選択したCADファイルをeDrawingsで開きます（軽量ビューア）。
 - **SolidWorks** — 選択ファイルをSolidWorksで開きます。
-- **Diff** — パーツ/図面の2バージョンを比較。コミット履歴ポップアップから選択したコミットを`_THEIRS`、現在を`_OURS`として`.backup/`に抽出し、SolidWorksで開きます。
 - **EXPORT** — 図面/パーツ/アセンブリをPDF/DXF/STEP/STEP_ASMに一括変換。非同期バックグラウンド実行。監視タイマー(3分)、UTF-8安全処理、デッドロック防止機能搭載。
 - **Version Description** — コミットメッセージを入力するテキストボックス。
 - **Upload Selected File Version** — 選択した修正ファイルをコミット、プッシュ、アップロードしロック解除。SolidWorks開封中または他者ロック時はブロック。
