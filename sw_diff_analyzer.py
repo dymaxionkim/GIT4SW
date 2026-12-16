@@ -711,6 +711,10 @@ class BackgroundDiffWorker:
         self._wake_event = threading.Event()
         self._lock = threading.Lock()
         self._run_lock = threading.Lock()  # Serialize sw_diff_runner.py executions
+        self._proc_lock = threading.Lock()
+        self._active_proc = None
+        self._active_cancel_file = None
+        self._pause_count = 0
         self._pending = {}  # lower_rel_path -> (rel_path, status)
         self._tracked_targets = {}  # lower_rel_path -> (rel_path, status)
         self._is_indexing = False
@@ -723,8 +727,50 @@ class BackgroundDiffWorker:
         self._thread = threading.Thread(target=self._loop, name="GIT4SW-BgDiffWorker", daemon=True)
         self._thread.start()
 
+    def _signal_cancel_active_subprocess(self):
+        with self._proc_lock:
+            cfile = self._active_cancel_file
+        if cfile:
+            try:
+                with open(cfile, "w", encoding="utf-8") as f:
+                    f.write("cancel")
+            except Exception:
+                pass
+
+    def pause_and_wait(self, timeout=20.0):
+        """Pause background COM diff extraction and wait for any active sw_diff_runner to finish."""
+        with self._lock:
+            self._pause_count += 1
+        self._signal_cancel_active_subprocess()
+
+        if self._run_lock.acquire(timeout=timeout):
+            self._run_lock.release()
+            return True
+
+        # Fallback: terminate hung subprocess if cooperative cancellation did not complete in time
+        with self._proc_lock:
+            proc = self._active_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        if self._run_lock.acquire(timeout=3.0):
+            self._run_lock.release()
+            return True
+        return False
+
+    def resume(self):
+        """Resume background COM diff extraction after a foreground BOM/Export/Find-Top task."""
+        with self._lock:
+            self._pause_count = max(0, self._pause_count - 1)
+            unpaused = (self._pause_count == 0)
+        if unpaused:
+            self._wake_event.set()
+
     def stop(self):
         self._stop_event.set()
+        self._signal_cancel_active_subprocess()
         self._wake_event.set()
 
     def clear_queue(self):
@@ -885,6 +931,7 @@ class BackgroundDiffWorker:
         with tempfile.TemporaryDirectory(prefix="git4sw_diff_") as tmpdir:
             jobs_json = os.path.join(tmpdir, "jobs.json")
             out_json = os.path.join(tmpdir, "out.json")
+            cancel_file = os.path.join(tmpdir, "cancel.flag")
             with open(jobs_json, "w", encoding="utf-8") as f:
                 json.dump({"jobs": jobs}, f, ensure_ascii=False)
 
@@ -896,6 +943,7 @@ class BackgroundDiffWorker:
                 "--allow-launch", "true" if allow_launch else "false",
                 "--respect-foreground", "true" if respect_foreground else "false",
                 "--time-budget", str(time_budget),
+                "--cancel-file", cancel_file,
             ]
             if solidworks_exe:
                 cmd.extend(["--solidworks-path", solidworks_exe])
@@ -910,31 +958,53 @@ class BackgroundDiffWorker:
 
             timeout_total = max(30, int(len(jobs) * (time_budget + 8) + (50 if allow_launch else 15)))
 
+            stderr_b = b""
+            returncode = None
             with self._run_lock:
+                if not allow_launch:
+                    with self._lock:
+                        paused = (self._pause_count > 0)
+                    if paused:
+                        return {}, True, None
+
                 self._set_suppress_auto_lock(True)
+                proc = None
                 try:
-                    proc = subprocess.run(
+                    proc = subprocess.Popen(
                         cmd,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
-                        timeout=timeout_total,
                         **kwargs,
                     )
+                    with self._proc_lock:
+                        self._active_proc = proc
+                        self._active_cancel_file = cancel_file
+                    _, stderr_b = proc.communicate(timeout=timeout_total)
+                    returncode = proc.returncode
                 except subprocess.TimeoutExpired:
+                    if proc is not None and proc.poll() is None:
+                        try:
+                            proc.kill()
+                            proc.communicate(timeout=2)
+                        except Exception:
+                            pass
                     return {}, False, f"Snapshot extraction timed out after {timeout_total}s"
                 finally:
+                    with self._proc_lock:
+                        self._active_proc = None
+                        self._active_cancel_file = None
                     self._set_suppress_auto_lock(False)
 
             if os.path.isfile(out_json):
                 data = _safe_read_json(out_json) or {}
                 return (
                     data.get("results") or {},
-                    bool(data.get("aborted_foreground")),
+                    bool(data.get("aborted_foreground") or data.get("aborted_cancelled")),
                     data.get("error"),
                 )
 
-            stderr_txt = proc.stderr.decode("utf-8", errors="replace").strip() if proc.stderr else ""
-            return {}, False, stderr_txt or f"sw_diff_runner exited with code {proc.returncode}"
+            stderr_txt = stderr_b.decode("utf-8", errors="replace").strip() if stderr_b else ""
+            return {}, False, stderr_txt or f"sw_diff_runner exited with code {returncode}"
 
     def _extract_batch(self, batch_items, allow_launch=False, respect_foreground=True, progress_cb=None):
         """Extract missing HEAD/Working snapshots for batch_items and compute/cache deltas.
@@ -1099,7 +1169,10 @@ class BackgroundDiffWorker:
             if not auto_bg:
                 continue
 
-            # Guard 0: Skip COM extraction if SolidWorks is not running or in cooldown backoff
+            # Guard 0: Skip COM extraction if paused, SolidWorks is not running, or in cooldown backoff
+            with self._lock:
+                if self._pause_count > 0:
+                    continue
             if callable(self._is_sw_running) and not self._is_sw_running():
                 continue
             if time.monotonic() < self._sw_not_running_until:
